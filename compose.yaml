@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: webbridge
+      POSTGRES_USER: webbridge
+      POSTGRES_PASSWORD: local-dev-password
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - webbridge-db:/var/lib/postgresql/data
+volumes:
+  webbridge-db:
