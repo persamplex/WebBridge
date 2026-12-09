@@ -353,6 +353,23 @@
      document.addEventListener("click",click,true);document.addEventListener("change",change,true);document.addEventListener("pointerup",pointer,true);document.addEventListener("keydown",key,true);window.addEventListener("pagehide",leave,{once:true});
    });
  }
+ // A named reasoning preset may share an identical control across Home and Chat.
+ // Cross-scope replay is limited to unique exact semantic selectors, never positional/class fallbacks.
+ function workflowTarget(step,args){
+   try{return find(step.target)}catch(original){
+     if(!args.reasoning_preset)throw original;
+     const loc=step.target,groups=[loc,...(loc.hints||[])];
+     for(const g of groups){
+       const selectors=g.selectors.filter(s=>/^[a-z][a-z0-9-]*\[(?:data-testid|data-test|aria-label)="[^"]+"\]$/i.test(s));
+       if(!selectors.length)continue;
+       try{
+         const e=find({...loc,...g,selectors,phase:"any",hints:[]});
+         if(safe(e)&&e.matches('button,[role=button],input[type=range],[role=slider],select,[role=option],[role=menuitemradio],[role=radio]'))return e;
+       }catch{}
+     }
+     throw original;
+   }
+ }
  async function workflow(args){
    let aborted=false;cancel=()=>{aborted=true};
    try{
@@ -360,13 +377,13 @@
      for(const step of args.steps){
        if(aborted)throw Error("Workflow cancelled");
        let e;
-       for(let n=0;n<30;n++){try{e=find(step.target);break}catch{await sleep(100)}}
+       for(let n=0;n<30;n++){try{e=workflowTarget(step,args);break}catch{await sleep(100)}}
        if(!e||!safe(e))throw Error("Action target missing or protected");
        if(step.operation!=="verify"&&(e.disabled||e.getAttribute("aria-disabled")==="true"))throw Error("Action target disabled");
        e.scrollIntoView({block:"nearest"});
        if(step.operation==="verify"){
          let matched=false;
-         for(let n=0;n<20;n++){if(aborted)throw Error("Workflow cancelled");try{e=find(step.target);if(valueOf(e,step.check)===step.fixed_value){matched=true;break}}catch{}await sleep(100)}
+         for(let n=0;n<20;n++){if(aborted)throw Error("Workflow cancelled");try{e=workflowTarget(step,args);if(valueOf(e,step.check)===step.fixed_value){matched=true;break}}catch{}await sleep(100)}
          if(!matched)throw Error("Recorded selection could not be verified");
        }else if(step.operation==="range"){
          if(!e.matches(sliderSelector))throw Error("Invalid slider target");
@@ -384,13 +401,13 @@
            }
          }
          await sleep(220);
-         e=find(step.target);
+         e=workflowTarget(step,args);
          if(sliderValue(e)===null||Number(sliderValue(e))!==wanted)throw Error("Recorded slider value could not be verified");
        }else if(step.operation==="choose"){
          if(!e.matches("select")||![...e.options].some(o=>o.value===step.fixed_value&&!o.disabled))throw Error("Recorded option unavailable");
          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value").set.call(e,step.fixed_value);
          e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}));await sleep(220);
-         if(find(step.target).value!==step.fixed_value)throw Error("Recorded selection could not be verified");
+         if(workflowTarget(step,args).value!==step.fixed_value)throw Error("Recorded selection could not be verified");
        }else if(step.operation==="click")e.click();
        else if(step.operation==="fill"){
          if(!e.matches("textarea,input[type=text],input:not([type]),input[type=search]")&&!e.isContentEditable)throw Error("Invalid text target");

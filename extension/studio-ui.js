@@ -28,6 +28,7 @@
  html[dir=rtl],html[dir=rtl] body{font-family:Vazirmatn,Tahoma,sans-serif;font-size:13px;line-height:1.75}html[dir=rtl] button,html[dir=rtl] select{font-family:inherit;font-weight:550}html[dir=rtl] .element-title{font-size:13px;font-weight:650}html[dir=rtl] .sub,html[dir=rtl] .group-top{font-size:11px;line-height:1.7}html[dir=rtl] .notice{font-size:12px;line-height:1.8}html[dir=rtl] h2{font-size:18px;font-weight:650}html[dir=rtl] .btn{font-size:11px;padding:6px 9px}html[dir=rtl] .footer{font-size:10px;font-weight:400}.scope-warning{border-inline-start:3px solid #e6bd77!important}.test-result{padding:9px 10px;margin-top:8px;border:1px solid #345266;border-radius:8px;background:#0d1928;font-size:11px;line-height:1.65}.test-result strong{font-weight:650;display:block}.test-result p{font-size:11px;margin:4px 0}.ok-result strong{color:#74dfc4}.scope-result{border-color:#9c7948}.scope-result strong{color:#f2d293}.fail-result{border-color:#975763}.fail-result strong{color:#ffb5bd}.scope-button{margin-top:5px;width:100%;border-color:#9c7948}.group-scope{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:7px 0;font-size:11px;color:#a8bed0}.group-scope select{width:125px;height:29px;font-size:11px}.selector-details{font-size:11px;color:#9eb6c8;margin:7px 0}.selector-details summary{cursor:pointer}.selector-details code{white-space:pre-wrap;max-height:100px!important;direction:ltr;text-align:left}.phase-summary{margin:5px 0;color:#9cd8cd}.footer-local:before{content:"● ";color:#75d8c0}
  .preset-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:9px 0}.preset-card{padding:9px;border:1px solid #344d60;background:#142337;border-radius:9px;display:flex;flex-direction:column;gap:5px}.preset-card strong{font-size:12px}.preset-card .btn{width:100%}.preset-code{display:block;direction:ltr;text-align:left;background:#0d1928;border:1px solid #344d60;border-radius:7px;padding:8px;margin:5px 0 15px;font-size:11px;overflow-wrap:anywhere}
  .studio-menu{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:12px 0}.studio-menu .btn{white-space:normal;min-height:36px;font-size:10px}.studio-menu .active{border-color:#65e4c6;background:#21443f;color:#95f2d9}.rule-panel{padding:12px;border:1px solid #30445a;border-radius:11px;background:#142236;margin:9px 0}.rule-panel h3{margin-bottom:6px}.rule-panel input:not([type=checkbox]),.rule-panel select{width:100%;margin:5px 0}.rule-heading{display:flex;align-items:center;gap:6px;min-width:0}.rule-heading>input,.rule-heading>select,.rule-heading>b,.rule-heading>span:not(.rule-number){flex:1;min-width:0}.rule-number{display:grid;place-items:center;flex-shrink:0;width:24px;height:24px;background:#213a49;border-radius:6px;color:#8ee4d0}.rule-group{border:1px solid #426075;border-radius:9px;padding:8px;margin:9px 0}.rule-condition{border-inline-start:2px solid #597d90;border-radius:5px;background:#0f1b2b;padding:7px;margin:7px 0}.rule-toggle{display:flex!important;align-items:center;gap:7px;margin:7px 0;font-size:11px}.rule-toggle input{width:15px;height:15px;accent-color:#65e4c6;flex-shrink:0}.danger-link{color:#f8a6ad;border-color:#704852}.mapping-delete{display:flex;justify-content:flex-end;margin-top:8px}.rule-order{font-size:11px;color:#a9c2d4;margin:8px 0}.permission-state{margin:10px 0;color:#83dfc8}.rule-panel .row{flex-wrap:wrap}
+ .studio-menu{grid-template-columns:repeat(2,minmax(0,1fr));position:sticky;top:0;z-index:2;background:#111e2e;padding:5px 0}.account-card{border:1px solid #344d60;padding:11px;margin:8px 0;border-radius:10px;background:#0f1b2b}.account-card.current{border-color:#65e4c6}.account-heading{display:flex;align-items:center;gap:10px}.account-avatar{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:#20443e;color:#92ead5;font-weight:700;flex-shrink:0}.account-name{min-width:0;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}.account-name small{font-size:10px;color:#a6b9ca}.account-buttons{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.account-new{padding-top:10px;margin-top:12px;border-top:1px solid #344d60}.rule-card .rule-heading>b{overflow-wrap:anywhere}.rule-state{font-size:10px;color:#9eb8ca;flex:0!important;white-space:nowrap}.rule-summary{background:#0d1928;border-radius:8px;padding:8px;margin-top:8px}.summary-line{display:flex;gap:8px;align-items:flex-start;font-size:11px;margin:4px 0}.summary-label{font-size:10px;color:#88daca;font-weight:700;min-width:32px;direction:ltr}.summary-text{min-width:0;overflow-wrap:anywhere;line-height:1.6}.rule-edit{border-top:1px solid #344d60;margin-top:12px;padding-top:8px}.rule-section-title{display:block;color:#a7e4d7;font-weight:650;margin-top:14px}.rule-panel .rule-heading input{margin:0}.rule-panel .rule-group{background:#102031}.rule-panel .rule-condition{background:#0d1928}
  @keyframes appear{from{opacity:0;transform:translateY(7px) scale(.99)}to{opacity:1;transform:translateY(0) scale(1)}}@keyframes pulse{50%{opacity:.5}}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
  `;
  root.append(style);
@@ -37,7 +38,7 @@
  const $=id=>document.getElementById(id);
  $("language").textContent=WB_I18N.lang==="fa"?"EN":"فا";$("language").onclick=async()=>{if(busy)return;await toggle();location.reload()};
  const roles=[["input",t("Message input"),true],["send",t("Send button"),true],["response",t("Assistant response"),true],["reasoning",t("Visible reasoning"),false],["stop",t("Stop generation"),false],["completion",t("Completion indicator"),false],["new_chat",t("New chat"),false],["private_chat",t("Private chat"),false],["private_indicator",t("Private mode indicator"),false]];
- let activeMenu="mapping",ruleDraft=null,recoveryAllowed=false;
+ let activeMenu="mapping",ruleDraft=null,recoveryAllowed=false,accountState=null,accountName="",editingRule=null;
  let model=null,models=[],busy=false,results={},openGroups=new Set(),draftName="",actionName="",actionValue="",importFile=null;
  let lastPhasePoll=0,lastModelPoll=0,currentURL=pageURL.href,capturePhase="auto",polling=false,sessionDraft=null,validationRequest=false,livePhase=null;
  function phaseText(phase){return t(phase==="home"?"Home":phase==="chat"?"In chat":"Any page")}
@@ -133,30 +134,63 @@
  const actionKinds=[["reload","Reload current page"],["home","Return to Home URL"],["clear_site_data","Clear cookies and site data"],["stop","Stop generation"],["error","Return custom error"]];
  const newCondition=()=>({kind:"no_response",selector:"",seconds:6,negate:false});
  function renderRecoverySettings(view){
-   const card=el("div","rule-panel");card.append(el("h3","",t("Site recovery permission")),el("p","",t("Allow automatic deletion of this site’s data after a failed request. This may sign you out and affect other tabs.")),el("p","permission-state",t(recoveryAllowed?"Permission enabled":"Permission disabled")));
-   card.append(btn(t(recoveryAllowed?"Disable site-data recovery":"Allow site-data recovery"),async()=>{
-     try{
-       if(!recoveryAllowed){
-         if(!confirm(t("Allow automatic cookie and site-data deletion for this website? Other tabs and subdomains may be affected.")))return;
-         const allowed=await chrome.permissions.request({permissions:["browsingData"]});
-         if(!allowed)throw Error(t("Browser permission not granted"));
-       }
-       recoveryAllowed=(await send("recovery_permission",{enabled:!recoveryAllowed})).allowed;render();
-     }catch(e){note(e.message,true)}
-   },"btn wide"));
-   card.append(el("p","sub",t("Only the selected browser account and website are affected. Shared-domain cookies may affect other tabs.")));view.append(card);
+   const card=el("div","rule-panel");card.append(el("h3","",t("Site recovery permission")),el("p","permission-state",t(model.recovery_data_allowed===false?"Disabled in dashboard":recoveryAllowed?"Permission enabled":"Browser permission not granted")),el("p","",t("This permission is enabled by default and managed from the web dashboard. Deletion only happens when a configured rule requests it.")));
+   view.append(card);
+ }
+ async function refreshAccounts(){accountState=await send("accounts",{action:"list"})}
+ async function changeAccount(action,id,name){
+   if(busy)return;
+   await run(t("Saving settings…"),async()=>{
+     accountState=await send("accounts",{action,id,name});
+     if(action==="new"||action==="switch"){note(t("Account changed. The website is reloading."));return}
+     if(action==="new"||action==="rename")accountName="";
+     note(t("Saved locally"));
+   })
+ }
+ function renderAccounts(view){
+   const box=el("div","rule-panel accounts-panel");
+   box.append(el("h3","",t("Website accounts")),el("p","",t("Save and switch sessions in this browser. Only one account is active at a time. Cookies and web storage stay on this device.")));
+   if(!accountState){box.append(btn(t("Refresh"),async()=>{try{await refreshAccounts();render()}catch(e){note(e.message,true)}}));view.append(box);return}
+   for(const a of accountState.accounts){
+     const active=a.id===accountState.active,def=a.id===accountState.defaultId;
+     const card=el("div","account-card"+(active?" current":"")),row=el("div","account-heading");
+     const avatar=el("span","account-avatar",a.name.slice(0,1).toUpperCase()),identity=el("div","account-name");
+     identity.append(el("strong","",a.id==="default"&&a.name==="Default"?t("Default account"):a.name),el("small","",t(active?"Active account":a.saved?"Saved session":"No saved session")+(def?" · "+t("Default account"):"")));
+     row.append(avatar,identity);card.append(row);
+     const controls=el("div","account-buttons");
+     if(active)controls.append(btn(t("Save current session"),()=>changeAccount("save",a.id),"btn primary"));
+     else{
+       controls.append(btn(t("Switch account"),()=>{if(confirm(t("Save the current session and switch to this account? Other tabs of this site must be closed.")))void changeAccount("switch",a.id)},"btn primary"));
+       controls.append(btn(t("Delete"),()=>{if(confirm(t("Delete this saved account session?")))void changeAccount("delete",a.id)},"btn danger-link"));
+     }
+     if(!def)controls.append(btn(t("Set as default"),()=>changeAccount("default",a.id)));
+     controls.append(btn(t("Rename"),()=>{const name=prompt(t("Account name"),a.name);if(name?.trim())void changeAccount("rename",a.id,name.trim())}));
+     card.append(controls);box.append(card);
+   }
+   const form=el("div","account-new");form.append(el("h3","",t("Add account")),el("p","sub",t("Save the current account and open an empty session. Sign in to the new account, then save its session.")));
+   const input=ruleInput(accountName,"Account name",v=>accountName=v);form.append(input,btn(t("Add account"),()=>{if(!accountName.trim())return note(t("Enter a unique account name"),true);if(confirm(t("Save the current session and clear the live cookies and web storage to add another account?")))void changeAccount("new",null,accountName.trim())},"btn primary wide"));
+   box.append(form,el("p","sub",t("Account switching covers cookies, localStorage and sessionStorage, not IndexedDB or other browser stores. Some websites may require signing in again.")));view.append(box);
+ }
+ function describeRule(rule){
+   const describe=c=>(c.negate?"NOT ":"")+t(conditionKinds.find(x=>x[0]===c.kind)?.[1]||c.kind)+(c.kind==="no_response"?" ("+c.seconds+" "+t("seconds short")+")":["exists","missing"].includes(c.kind)?" ("+(c.selector||"…")+")":"");
+   return rule.groups.map(g=>(g.negate?"NOT ":"")+"("+g.conditions.map(describe).join(" "+g.operator.toUpperCase()+" ")+")").join(" "+rule.operator.toUpperCase()+" ");
  }
  function renderRules(view){
    if(!ruleDraft)ruleDraft=structuredClone(model.fallback||{enabled:false,rules:[]});
    const intro=el("div","rule-panel");intro.append(el("h3","",t("Fallback rules")),el("p","",t("First matching rule runs once per request. Rules abort the current request; messages are never automatically resent.")),toggleRow("Enable fallback rules",ruleDraft.enabled,v=>ruleDraft.enabled=v));
-   const bar=el("div","row");bar.append(btn(t("Add rule"),()=>{if(ruleDraft.rules.length>=20)return;ruleDraft.rules.push({name:"Rule "+(ruleDraft.rules.length+1),enabled:true,stage:"waiting",operator:"and",groups:[{operator:"and",negate:false,conditions:[newCondition()]}],actions:["error"],error:"No response in time"});render()}),btn(t("Save rules"),()=>run(t("Saving settings…"),async()=>{
+   const bar=el("div","row");bar.append(btn(t("Add rule"),()=>{if(ruleDraft.rules.length>=20)return;ruleDraft.rules.push({name:"Rule "+(ruleDraft.rules.length+1),enabled:true,stage:"waiting",operator:"and",groups:[{operator:"and",negate:false,conditions:[newCondition()]}],actions:["error"],error:"No response in time"});editingRule=ruleDraft.rules.length-1;render()}),btn(t("Save rules"),()=>run(t("Saving settings…"),async()=>{
      for(const r of ruleDraft.rules){if(!r.name.trim()||!r.actions.length||r.groups.some(g=>g.conditions.some(c=>["exists","missing"].includes(c.kind)&&!c.selector.trim())))throw Error(t("Complete every rule before saving"))}
      model=await send("fallback",{name:model.name,version:model.version,fallback:ruleDraft});ruleDraft=structuredClone(model.fallback);note(t("Fallback rules saved"))
-   }),"btn primary"));intro.append(bar);view.append(intro);
+   }),"btn primary"));intro.append(bar);
+   intro.append(btn(t("Use timeout template"),()=>{if(ruleDraft.rules.length>=20)return;ruleDraft.rules.push({name:t("Response timeout"),enabled:true,stage:"waiting",operator:"and",groups:[{operator:"and",negate:false,conditions:[newCondition(),{kind:"generating",selector:"",seconds:6,negate:true}]}],actions:["error"],error:"Response timeout"});editingRule=ruleDraft.rules.length-1;render()},"btn wide"));
+   view.append(intro);
    ruleDraft.rules.forEach((rule,ri)=>{
-     const card=el("div","rule-panel");const head=el("div","rule-heading");head.append(el("span","rule-number",String(ri+1)),ruleInput(rule.name,"Rule name",v=>rule.name=v),btn("↑",()=>{if(ri){[ruleDraft.rules[ri-1],ruleDraft.rules[ri]]=[rule,ruleDraft.rules[ri-1]];render()}}),btn(t("Delete"),()=>{ruleDraft.rules.splice(ri,1);render()},"btn danger-link"));card.append(head,toggleRow("Enabled",rule.enabled,v=>rule.enabled=v));
-     card.append(el("label","","WHEN"),ruleSelect([["before_send","Before sending"],["waiting","Waiting for response…"],["failure","On failure"]],rule.stage,v=>rule.stage=v));
-     card.append(el("label","",t("Combine groups")),ruleSelect([["and","AND · All"],["or","OR · Any"]],rule.operator,v=>rule.operator=v));
+     const card=el("div","rule-panel rule-card");const head=el("div","rule-heading");head.append(el("span","rule-number",String(ri+1)),el("b","",rule.name),el("span","rule-state",t(rule.enabled?"Enabled":"Disabled")),btn(t(editingRule===ri?"Done":"Edit"),()=>{editingRule=editingRule===ri?null:ri;render()}));card.append(head);
+     const summary=el("div","rule-summary");const condition=el("div","summary-line");condition.append(el("span","summary-label","IF"),el("span","summary-text",describeRule(rule)));const action=el("div","summary-line");action.append(el("span","summary-label","THEN"),el("span","summary-text",rule.actions.map(id=>t(actionKinds.find(a=>a[0]===id)?.[1]||id)).join(" → ")));summary.append(condition,action);card.append(summary);
+     if(editingRule!==ri){view.append(card);return}
+     const edit=el("div","rule-edit");edit.append(ruleInput(rule.name,"Rule name",v=>rule.name=v));const moveRow=el("div","row");moveRow.append(btn("↑ "+t("Move up"),()=>{if(ri){[ruleDraft.rules[ri-1],ruleDraft.rules[ri]]=[rule,ruleDraft.rules[ri-1]];editingRule=ri-1;render()}}),btn("↓ "+t("Move down"),()=>{if(ri<ruleDraft.rules.length-1){[ruleDraft.rules[ri+1],ruleDraft.rules[ri]]=[rule,ruleDraft.rules[ri+1]];editingRule=ri+1;render()}}),btn(t("Delete"),()=>{if(confirm(t("Delete rule?"))){ruleDraft.rules.splice(ri,1);editingRule=null;render()}},"btn danger-link"));edit.append(moveRow,toggleRow("Enabled",rule.enabled,v=>rule.enabled=v));card.append(edit);
+     card.append(el("label","",t("When to check")),ruleSelect([["before_send","Before sending"],["waiting","Waiting for response…"],["failure","On failure"]],rule.stage,v=>rule.stage=v));
+     card.append(el("label","rule-section-title",t("If conditions match")),ruleSelect([["and","AND · All"],["or","OR · Any"]],rule.operator,v=>rule.operator=v));
      rule.groups.forEach((group,gi)=>{
        const g=el("div","rule-group");const gh=el("div","rule-heading");gh.append(el("b","",t("Condition group")+" "+(gi+1)),btn(t("Delete"),()=>{if(rule.groups.length>1){rule.groups.splice(gi,1);render()}},"btn danger-link"));g.append(gh,ruleSelect([["and","AND · All"],["or","OR · Any"]],group.operator,v=>group.operator=v),toggleRow("NOT · Negate group",group.negate,v=>group.negate=v));
        group.conditions.forEach((c,ci)=>{
@@ -169,7 +203,7 @@
        });
        g.append(btn(t("Add condition"),()=>{if(group.conditions.length<8){group.conditions.push(newCondition());render()}},"btn wide"));card.append(g);
      });
-     card.append(btn(t("Add group"),()=>{if(rule.groups.length<6){rule.groups.push({operator:"and",negate:false,conditions:[newCondition()]});render()}},"btn wide"),el("label","",t("Actions")));
+     card.append(btn(t("Add group"),()=>{if(rule.groups.length<6){rule.groups.push({operator:"and",negate:false,conditions:[newCondition()]});render()}},"btn wide"),el("label","rule-section-title",t("Then perform actions")));
      for(const [id,label] of actionKinds)card.append(toggleRow(label,rule.actions.includes(id),v=>{rule.actions=v?[...rule.actions,id]:rule.actions.filter(x=>x!==id);render()}));
      const order=el("div","rule-order");for(const [i,id] of rule.actions.filter(x=>x!=="error"&&x!=="stop").entries()){const line=el("div","rule-heading");line.append(el("span","",String(i+1)+". "+t(actionKinds.find(a=>a[0]===id)[1])),btn("↑",()=>{const at=rule.actions.indexOf(id);if(at>0){[rule.actions[at-1],rule.actions[at]]=[rule.actions[at],rule.actions[at-1]];render()}}));order.append(line)}card.append(order);
      card.append(el("label","",t("Error message")),ruleInput(rule.error,"Error message",v=>rule.error=v));view.append(card);
@@ -178,18 +212,20 @@
  function render(){
   const view=$("view");const body=panel.querySelector(".body"),scroll=body.scrollTop;view.replaceChildren();requestAnimationFrame(()=>{body.scrollTop=scroll});
   if(!model){
-    const intro=el("div","intro-card");intro.append(el("span","eyebrow",t("CURRENT WEBSITE")),heading(t("Create or edit a model"),t("Capture and validate without leaving this page.")),el("div","site-chip","● "+pageURL.hostname));view.append(intro);
+    const intro=el("div","intro-card");intro.append(el("span","eyebrow",t("CURRENT WEBSITE")),heading(t("Create or edit a model"),t("Capture and validate without leaving this page.")),el("div","site-chip","● "+pageURL.hostname));view.append(intro,btn(t("Website accounts"),async()=>{try{await refreshAccounts();activeMenu="accounts";render()}catch(e){note(e.message,true)}},"btn wide"));
+    if(activeMenu==="accounts"){renderAccounts(view);view.append(btn(t("Back to model setup"),()=>{activeMenu="mapping";render()}));return}
     if(models.length){const label=el("label","",t("Existing models"));const select=el("select");select.append(new Option(t("Select model"),""));models.forEach(m=>select.append(new Option(m.name+" · "+t(m.status),m.name)));view.append(label,select,btn(t("Attach selected model to this tab"),()=>run(t("Attaching model…"),async()=>{if(!select.value)throw Error(t("Choose a model"));await setModel(await send("bind",{name:select.value}));note(t("Model attached to this tab"))}),"btn wide"))}
     const label=el("label","",t("New model ID")),input=el("input");input.placeholder="my-web-model";input.value=draftName;input.maxLength=80;input.setAttribute("aria-label",t("New model ID"));input.autocomplete="off";input.spellcheck=false;input.addEventListener("input",()=>draftName=input.value);input.disabled=busy;view.append(label,input,btn(t("Create model from this website"),()=>run(t("Creating model…"),async()=>{if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(draftName.trim()))throw Error(t("Enter a valid model ID (letters, numbers, . _ -)"));await setModel(await send("create",{name:draftName.trim()}));draftName="";note(t("Model created. Capture the three required elements."))}),"btn primary wide"));input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!busy){e.preventDefault();view.querySelector(".primary")?.click()}});
     const imp=el("div","section");imp.append(el("h3","",t("Import saved model")));const file=el("input","file");file.type="file";file.id="model-file";file.accept=".webmodel,.json";file.addEventListener("change",async()=>{try{if(!file.files[0])return;importFile=JSON.parse(await file.files[0].text());draftName=importFile.name||"";note(t("Import loaded. Confirm the model ID."));render()}catch{note(t("Invalid file"),true)}});const tile=el("div","import-tile");const filename=el("span","filename",importFile?t("Model file loaded"):t("No file selected"));tile.append(btn(t("Choose file"),()=>file.click()),filename);imp.append(file,tile,btn(importFile?t("Import ")+(draftName||"model"):t("Import into current website"),()=>run(t("Importing model…"),async()=>{if(!importFile)throw Error(t("Choose a .webmodel file"));if(new URL(importFile.url).origin!==pageURL.origin)throw Error(t("Open the original model website before importing"));await setModel(await send("import",{...importFile,name:draftName||importFile.name}));importFile=null}),"btn wide"));view.append(imp);
     return;
   }
-  const header=el("div","modelhead");const info=el("div");info.append(el("span","eyebrow",t("MODEL / ")+model.name),el("h2","",t("Element mapping")));header.append(info,el("span","pill "+model.status,WB_I18N.lang==="fa"?t(model.status):model.status.toUpperCase()));view.append(header,el("p","site",pageURL.hostname+" · v"+model.version));
+  const header=el("div","modelhead");const info=el("div");info.append(el("span","eyebrow",t("MODEL / ")+model.name),el("h2","",t(activeMenu==="accounts"?"Website accounts":activeMenu==="rules"?"Fallback rules":activeMenu==="settings"?"Studio settings":"Element mapping")));header.append(info,el("span","pill "+model.status,WB_I18N.lang==="fa"?t(model.status):model.status.toUpperCase()));view.append(header,el("p","site",pageURL.hostname+" · v"+model.version));
   const menu=el("div","studio-menu");
-  for(const [id,label] of [["mapping","Element mapping"],["rules","Fallback rules"],["settings","Studio settings"]]){
-    const b=btn(t(label),async()=>{activeMenu=id;if(id==="settings")try{recoveryAllowed=(await send("recovery_permission")).allowed}catch(e){note(e.message,true)}render()},"btn "+(activeMenu===id?"active":""));menu.append(b)
+  for(const [id,label] of [["mapping","Element mapping"],["accounts","Website accounts"],["rules","Fallback rules"],["settings","Studio settings"]]){
+    const b=btn(t(label),async()=>{activeMenu=id;try{if(id==="settings")recoveryAllowed=(await send("recovery_permission")).allowed;if(id==="accounts")await refreshAccounts()}catch(e){note(e.message,true)}render()},"btn "+(activeMenu===id?"active":""));menu.append(b)
   }
   view.append(menu);
+  if(activeMenu==="accounts"){renderAccounts(view);return}
   if(activeMenu==="rules"){renderRules(view);return}
   if(activeMenu==="settings"){renderRecoverySettings(view);return}
   const settings=sessionDraft||config();

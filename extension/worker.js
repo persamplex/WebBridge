@@ -1,3 +1,4 @@
+importScripts("accounts.js");
 let socket, timer, reconnectTimer, attempt = 0, generation = 0;
 const jobs = new Map();
 const studioPending=new Map();
@@ -165,14 +166,49 @@ async function rpc(ws,m){
   if(!/^[a-f0-9-]{36}$/.test(m.profile))throw Error("Invalid profile");
   const url=new URL(m.url);
   if(!["https:","http:"].includes(url.protocol)||url.username||url.password)throw Error("Invalid website");
-  const key="profile_"+m.profile;
+  if(accountLocks.has(url.origin))throw Error("Website is busy");
+  const conversation=m.args?.conversation;
+  if(conversation&&!/^[a-f0-9-]{36}$/.test(conversation))throw Error("Invalid conversation ID");
+  const key=conversation?"conversation_"+m.profile+"_"+conversation:"profile_"+m.profile;
   const prev=(await chrome.storage.session.get(key))[key];
+  if(m.command==="conversation_open"){
+    if(!conversation||!await chrome.permissions.contains({origins:[url.origin+"/*"]}))throw Error("Grant website permission first");
+    if(prev){
+      try{const tab=await chrome.tabs.get(prev);if(new URL(tab.url).origin===url.origin){reply("rpc_result",{result:{created:false,tab_id:prev}});return}}catch{}
+      throw Error("Conversation tab is missing or changed; start a new conversation ID");
+    }
+    const home=new URL(m.args.home_url||url.origin+"/");
+    if(home.origin!==url.origin||home.username||home.password)throw Error("Invalid home URL");
+    const bindings=await chrome.storage.session.get(null);
+    if(Object.keys(bindings).filter(k=>k.startsWith("conversation_"+m.profile+"_")).length>=20)throw Error("Too many conversation tabs. Close an unused conversation tab first.");
+    if([...jobs.values()].some(j=>j.recovering&&j.origin===url.origin))throw Error("Website recovery is in progress");
+    const tab=await chrome.tabs.create({url:home.href,active:false});
+    const job={tab:tab.id,ws,cancelled:false,origin:url.origin};jobs.set(m.id,job);
+    try{
+      await waitForTab(tab.id);checkJob(job);
+      const args={...m.args,strategy:m.args.private?"private":"home",home_url:home.href};
+      // A newly opened home page already represents a fresh chat. No New chat button required.
+      if(m.args.private)await startSession(job,args);
+      else{
+        let ready=false;
+        for(let i=0;i<35;i++){
+          try{const snap=await agentCall(job,"chat_snapshot",args),h=await agentCall(job,"health",args);if(h.elements.input==="available"&&snap.responses.length===0){ready=true;break}}catch{}
+          await pause(300);
+        }
+        if(!ready)throw Error("Could not verify an empty conversation on the Home URL");
+      }
+      await chrome.storage.session.set({[key]:tab.id});
+      reply("rpc_result",{result:{created:true,tab_id:tab.id}});
+    }catch(e){await chrome.tabs.remove(tab.id).catch(()=>{});throw e}
+    return;
+  }
   if(m.command==="open"){
     if(prev){try{const t=await chrome.tabs.get(prev);if(new URL(t.url).origin===url.origin){await chrome.tabs.update(prev,{active:true});reply("rpc_result",{result:{tab_id:prev}});return}}catch{}}
     const tab=await chrome.tabs.create({url:url.href,active:true});
     await chrome.storage.session.set({[key]:tab.id});
     reply("rpc_result",{result:{tab_id:tab.id}});return;
   }
+  if(accountLocks.has(url.origin))throw Error("Website is busy");
   if(!["capture","chat","record","workflow","health","close","reload","start_session"].includes(m.command))throw Error("Unsupported command");
   if(!prev)throw Error("Profile tab missing; reopen it in dashboard");
   const tab=await chrome.tabs.get(prev);
@@ -267,15 +303,8 @@ async function studioFrame(sender,m){
  const frameURL=new URL(sender.url), expected=new URL(frameURL.searchParams.get("site"));
  if(!studioTabs.has(tabId)||expected.origin!==u.origin||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Studio is not authorized on this tab");
  const data=m.data||{};
- if(m.operation==="recovery_permission"){
-   const key="recovery_allow_"+u.origin;
-   if(data.enabled===false)await storage.remove(key);
-   if(data.enabled===true){
-     if(!await chrome.permissions.contains({permissions:["browsingData"]}))throw Error("Browser permission not granted");
-     await storage.set({[key]:true});
-   }
-   return {allowed:!!(await storage.get(key))[key]&&await chrome.permissions.contains({permissions:["browsingData"]})};
- }
+ if(m.operation==="accounts")return accountAction(tabId,u.origin,data);
+ if(m.operation==="recovery_permission")return {allowed:await chrome.permissions.contains({permissions:["browsingData"]})};
  if(m.operation==="current_page")return {url:tab.url,busy:[...jobs.values()].some(j=>j.tab===tabId)};
  if(["frame_ready","visibility","resize","move","close"].includes(m.operation)){
    if(m.operation==="frame_ready")frameReady.add(tabId);
@@ -359,7 +388,7 @@ async function waitForTab(tabId){
 chrome.tabs.onRemoved.addListener(async id=>{
  studioTabs.delete(id);frameReady.delete(id);studioOrigins.delete(id);await chrome.storage.session.remove("studio_"+id);
  const bindings=await chrome.storage.session.get(null);
- const stale=Object.entries(bindings).filter(([k,v])=>k.startsWith("profile_")&&v===id).map(([k])=>k);
+ const stale=Object.entries(bindings).filter(([k,v])=>(k.startsWith("profile_")||k.startsWith("conversation_"))&&v===id).map(([k])=>k);
  if(stale.length)await chrome.storage.session.remove(stale);
 });
 
@@ -483,7 +512,7 @@ async function startSession(job,args){
  }else{
    const role=args.strategy==="private"?"private_chat":"new_chat";
    const steps=args.workflows?.[role]||(args.elements?.[role]?[{operation:"click",target:args.elements[role]}]:null);
-   if(!steps)throw Error("Configure "+role+" first");
+   if(!steps){if(role==="new_chat"){return startSession(job,{...args,strategy:"home"})}throw Error("Configure "+role+" first")}
    // Private chat may only be exposed on the home page. Navigate there only when a configured home-scoped control requires it.
    if(steps[0]?.target?.phase==="home"&&new URL((await chrome.tabs.get(job.tab)).url).pathname!==url.pathname){
      await chrome.tabs.update(job.tab,{url:url.href});await waitForTab(job.tab);
@@ -535,8 +564,8 @@ async function recoverSite(job,args,config){
  if(Date.now()-((await chrome.storage.session.get(cooldownKey))[cooldownKey]||0)<60000)throw Error("Recovery cooldown is active");
  if(config.steps.includes("clear_site_data")){
    if(tab.incognito)throw Error("Site data recovery is not available in incognito");
-   const key="recovery_allow_"+job.origin;
-   if(!(await storage.get(key))[key]||!await chrome.permissions.contains({permissions:["browsingData"]}))throw Error("Enable site-data recovery in the extension on this website first");
+   if(args.recovery_data_allowed===false)throw Error("Site-data recovery disabled in dashboard");
+   if(!await chrome.permissions.contains({permissions:["browsingData"]}))throw Error("Browser permission not granted");
  }
  await chrome.storage.session.set({[cooldownKey]:Date.now()});
  // If generation may still be running, attempt a positively identified Stop before navigation.
@@ -549,6 +578,8 @@ async function recoverSite(job,args,config){
      // except cookies, which Chrome scopes to the registrable domain.
      await chrome.scripting.executeScript({target:{tabId:job.tab},func:()=>{sessionStorage.clear();localStorage.clear()}});
      await chrome.browsingData.remove({origins:[job.origin],since:0},{cookies:true,localStorage:true,indexedDB:true,cacheStorage:true,serviceWorkers:true});
+     const vault=await accountVault(job.origin),active=vault.accounts.find(a=>a.id===vault.active);
+     if(active){active.snapshot=null;active.updated=Date.now();await storage.set({[accountKey(job.origin)]:vault})}
      checkJob(job);await chrome.tabs.update(job.tab,{url:home.href});await waitForTab(job.tab);
    }else if(step==="home"){await chrome.tabs.update(job.tab,{url:home.href});await waitForTab(job.tab)}
    else{await chrome.tabs.reload(job.tab);await waitForTab(job.tab)}

@@ -1,5 +1,6 @@
 """Constrained browser RPC, persistent web models, validation and chat API."""
 import asyncio
+import hashlib
 import json
 import re
 import secrets
@@ -7,7 +8,7 @@ import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import uuid4, uuid5, NAMESPACE_URL
 
 from fastapi import Depends, HTTPException, Request, Header
 from fastapi.responses import StreamingResponse
@@ -125,6 +126,9 @@ def website_origin(value):
 class ReassignInput(BaseModel):
     client_id: str
 
+class RecoveryPermission(BaseModel):
+    enabled: bool
+
 class RecoveryConfig(BaseModel):
     model_config=ConfigDict(extra="forbid")
     enabled: bool = False
@@ -190,6 +194,7 @@ class ProfileInput(BaseModel):
     account: bool = False
 
 class ChatOptions(BaseModel):
+    conversation_id: str | None = Field(default=None,min_length=1,max_length=128,pattern=r"^[a-zA-Z0-9_.:-]+$")
     account: str | None = Field(default=None,max_length=80)
     new_chat: bool = False
     private_chat: bool = False
@@ -212,6 +217,7 @@ class Bridge:
     def __init__(self, app, sessions, registry, admin):
         self.sessions, self.registry = sessions, registry
         self.pending = {}
+        self.conversation_history = {}
         self.locks = defaultdict(asyncio.Lock)
         self.events = deque(maxlen=1500)
         self.key_rate = defaultdict(deque)
@@ -283,11 +289,11 @@ class Bridge:
     async def start_session(self,model,private=False):
         config=model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","strategy":"button" if "new_chat" in model["elements"] or "new_chat" in model.get("workflows",{}) else "current"}
         strategy="private" if private else config["strategy"]
-        if strategy=="current":raise HTTPException(422,"Configure a fresh-chat strategy in Studio first")
+        if strategy=="current":strategy="home"
         if strategy=="private" and not ("private_chat" in model["elements"] or "private_chat" in model.get("workflows",{})):
             raise HTTPException(422,"Configure a private-chat control or workflow first; normal chat will not be used")
         if strategy=="button" and not ("new_chat" in model["elements"] or "new_chat" in model.get("workflows",{})):
-            raise HTTPException(422,"Capture a new-chat button or choose Home URL")
+            strategy="home"
         return await self.rpc(model,"start_session",{"strategy":strategy,"home_url":config["home_url"],"elements":model["elements"],"workflows":model.get("workflows",{})},timeout=35)
 
     async def rpc(self, model, command, args=None, on_delta=None, timeout=100, on_progress=None):
@@ -302,7 +308,7 @@ class Bridge:
         await self.event(command+".start",model["name"],rid)
         stop_generation=False
         try:
-            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"recovery":model.get("recovery") or {},"fallback":model.get("fallback") or {},"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
+            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"recovery_data_allowed":model.get("recovery_data_allowed",True),"recovery":model.get("recovery") or {},"fallback":model.get("fallback") or {},"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
             async with asyncio.timeout(timeout):
                 while True:
                     if self.registry.items.get(client_id) is not connection:
@@ -374,6 +380,14 @@ class Bridge:
                 m={"account_profile":payload.account,"name":payload.name,"url":source["url"],"client_id":payload.client_id,"profile":str(uuid4()),"source_model":source.get("source_model") or name,"tab_id":None,"elements":source["elements"],"workflows":source.get("workflows",{}),"session":source.get("session"),"recovery":RecoveryConfig().model_dump(),"fallback":RuleConfig().model_dump(),"status":"draft","version":1,"validation":[]}
                 await self.save(m)
                 await self.event("profile.create",m["name"],detail="Cloned configuration; browser data not copied")
+                return m
+
+        @app.put("/api/models/{name}/recovery-permission",dependencies=auth)
+        async def recovery_permission(name:str,payload:RecoveryPermission):
+            if self.locks[name].locked():raise HTTPException(409,"Model is busy. Cancel or wait before editing.")
+            async with self.locks[name]:
+                m=await self.get(name);m["recovery_data_allowed"]=payload.enabled;m["version"]+=1
+                await self.save(m)
                 return m
 
         @app.put("/api/models/{name}/recovery",dependencies=auth)
@@ -674,11 +688,21 @@ class Bridge:
                 raise HTTPException(409,"Model must pass validation")
             if any(msg.get("role") not in {"system","developer","user","assistant"} or not isinstance(msg.get("content"),str) for msg in payload.messages) or payload.messages[-1].get("role")!="user":
                 raise HTTPException(422,"Only text messages ending in a user message are supported")
-            if len(payload.messages)==1 or payload.webbridge.history_mode=="append":
-                prompt=payload.messages[-1]["content"]
+            # Conversations are isolated by model AND caller credential. No plaintext history is retained.
+            caller=hashlib.sha256((request.headers.get("authorization") or request.cookies.get("wb_session") or "").encode()).hexdigest()
+            namespace=caller+":"+m["profile"]
+            def history_hash(messages):
+                return hashlib.sha256(json.dumps([{"role":x["role"],"content":x["content"]} for x in messages],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+            config=m.get("session") or {}
+            private=payload.webbridge.private_chat or (not payload.webbridge.new_chat and config.get("strategy")=="private")
+            mode="private" if private else "normal"
+            if payload.webbridge.conversation_id:
+                conversation=str(uuid5(NAMESPACE_URL,namespace+":"+mode+":"+payload.webbridge.conversation_id))
             else:
-                prompt="Conversation supplied by the API client:\n\n"+"\n\n".join(f"{msg['role'].upper()}: {msg['content']}" for msg in payload.messages)
-            if not prompt.strip() or len(prompt)>50000:
+                previous=self.conversation_history.get((namespace,mode,history_hash(payload.messages[:-1]))) if len(payload.messages)>1 else None
+                conversation=previous if isinstance(previous,str) else str(uuid4())
+            prompt=payload.messages[-1]["content"]
+            if not prompt.strip() or len(prompt)>50000 or sum(len(x["content"]) for x in payload.messages)>50000:
                 raise HTTPException(422,"Invalid prompt length")
             rid="chatcmpl-"+uuid4().hex
             created=int(datetime.now(timezone.utc).timestamp())
@@ -705,12 +729,22 @@ class Bridge:
                         if not steps or len(value)>5000:raise HTTPException(422,"Unknown or invalid model action: "+action)
                         if action.startswith("reasoning_") and steps[-1].get("operation") not in {"range","choose","verify"}:
                             raise HTTPException(422,"Reasoning preset has no final verification: "+action)
-                        prepared.append((steps,value))
-                    if payload.webbridge.private_chat or payload.webbridge.new_chat or config.get("fresh_each_request"):
-                        await self.start_session(latest,private=payload.webbridge.private_chat)
-                    for steps,value in prepared:
-                        await self.rpc(latest,"workflow",{"steps":steps,"value":value},timeout=60)
-                    return await self.rpc(latest,"chat",{"elements":latest["elements"],"prompt":prompt,"include_reasoning":include_reasoning,"allow_recovery":True},on_delta=on_delta,on_progress=on_progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") or (latest.get("fallback") or {}).get("enabled") else 100)
+                        prepared.append((steps,value,action))
+                    # A new conversation owns a separate browser tab. Initialize only once.
+                    opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=55)
+                    if not opened or not isinstance(opened.get("created"),bool):raise HTTPException(502,"Browser extension must be updated for conversation tabs")
+                    message=prompt
+                    if opened["created"] and len(payload.messages)>1 and payload.webbridge.history_mode!="append":
+                        message="Conversation supplied by the API client:\n\n"+"\n\n".join(f"{msg['role'].upper()}: {msg['content']}" for msg in payload.messages)
+                    for steps,value,action in prepared:
+                        await self.rpc(latest,"workflow",{"conversation":conversation,"steps":steps,"value":value,"reasoning_preset":action.startswith("reasoning_")},timeout=60)
+                    answer=await self.rpc(latest,"chat",{"conversation":conversation,"elements":latest["elements"],"prompt":message,"include_reasoning":include_reasoning,"allow_recovery":True},on_delta=on_delta,on_progress=on_progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") or (latest.get("fallback") or {}).get("enabled") else 100)
+                    if not payload.webbridge.conversation_id:
+                        signature=(namespace,mode,history_hash(payload.messages+[{"role":"assistant","content":answer}]))
+                        previous=self.conversation_history.get(signature)
+                        self.conversation_history[signature]=conversation if previous in (None,conversation) and signature not in self.conversation_history else (conversation if previous==conversation else False)
+                        while len(self.conversation_history)>512:self.conversation_history.pop(next(iter(self.conversation_history)))
+                    return answer
             if not payload.stream:
                 reasoning=""
                 async def observe(progress):
