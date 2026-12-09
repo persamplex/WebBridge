@@ -1,0 +1,42 @@
+from datetime import datetime, timezone
+from sqlalchemy import String, DateTime, Boolean
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+class Base(DeclarativeBase):
+    pass
+
+class BrowserClient(Base):
+    __tablename__ = "browser_clients"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    key_digest: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+from sqlalchemy import Text, Index
+class WebModel(Base):
+    __tablename__="web_models"
+    name: Mapped[str]=mapped_column(String(80),primary_key=True)
+    config: Mapped[str]=mapped_column(Text,nullable=False)
+
+class ApiKey(Base):
+    __tablename__="api_keys"
+    id: Mapped[str]=mapped_column(String(36),primary_key=True)
+    name: Mapped[str]=mapped_column(String(120),nullable=False)
+    digest: Mapped[str]=mapped_column(String(64),nullable=False,unique=True)
+    scope: Mapped[str]=mapped_column(Text,nullable=False)
+    created_at: Mapped[str]=mapped_column(String(40),nullable=False)
+    revoked: Mapped[bool]=mapped_column(Boolean,nullable=False)
+
+class ExecutionEvent(Base):
+    __tablename__="execution_events"
+    id: Mapped[str]=mapped_column(String(36),primary_key=True)
+    timestamp: Mapped[str]=mapped_column(String(40),nullable=False,index=True)
+    stage: Mapped[str]=mapped_column(String(80),nullable=False)
+    model: Mapped[str|None]=mapped_column(String(80))
+    request_id: Mapped[str|None]=mapped_column(String(36))
+    detail: Mapped[str|None]=mapped_column(Text)

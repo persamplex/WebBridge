@@ -1,5 +1,82 @@
 # WebBridge
 
-Universal Web-to-API platform. Development follows the phased engineering specification, starting with authenticated browser connectivity and client management.
+A self-hosted browser-to-API workspace. WebBridge runs websites through a Chrome MV3 extension in user-authorized tabs, using saved DOM locators and deterministic actions rather than an AI planner.
 
-This repository is being built incrementally; it is not yet a complete Web-to-API platform.
+## Quick start (Docker)
+
+Create a persistent data directory and one fixed administrator secret. Keep this secret and the environment file outside Git; do not generate a replacement on each deployment.
+
+```sh
+mkdir -p ./runtime-data
+chmod 700 ./runtime-data
+printf 'WEBBRIDGE_ADMIN_TOKEN=%s\nWEBBRIDGE_EXTENSION_ORIGINS=chrome-extension://%s\n' "$(openssl rand -hex 32)" "$(cat deploy/extension-id.txt)" > server.env
+chmod 600 server.env
+sudo chown 10001:10001 ./runtime-data
+docker build --build-arg WEBBRIDGE_PUBLIC_URL=https://YOUR_HOST/webbridge/ -t webbridge:local .
+docker run -d --name webbridge --restart unless-stopped --env-file server.env -p 127.0.0.1:19497:8000 -v "$PWD/runtime-data:/data" --security-opt no-new-privileges --cap-drop ALL webbridge:local
+```
+
+Serve the container behind an HTTPS reverse proxy that strips the /webbridge prefix, passes the HTTPS scheme and supports WebSocket upgrades and unbuffered SSE. See deploy/nginx.example.conf. The image is configured for a /webbridge deployment. In local development, the original FastAPI/Vite workflow can be used without the prefix; set WEBBRIDGE_ALLOW_LOCAL_WS=true for loopback only.
+
+## Browser setup (v0.5.3)
+
+1. Open the dashboard and sign in with the fixed administrator password. Create a Browser client and copy its connection URL and one-time key.
+2. Download and extract the extension ZIP; enable Developer mode on chrome://extensions and Load unpacked. Reload the existing unpacked extension on upgrades to preserve its settings.
+3. Enter the server address and key in the compact extension popup. The displayed WS RTT is the measured application-layer ping/pong round trip; connection settings are collapsible.
+4. Visit the target website, log in manually, then open the extension and choose Allow & open studio. Alternatively, choose another website by URL in the popup. Permission is scoped to the selected origin.
+5. The floating, draggable Model Studio appears on the website in an isolated extension-origin frame. Site CSS and page keyboard handlers do not leak into its inputs. A pending launch survives the permission prompt closing the popup. Create a model using the current tab, attach an existing model, or import a .webmodel file. Capture the input, send and response elements directly on that page.
+6. Test each element; the located element is highlighted. Capture additional Hint groups as alternatives, test each independently, promote/reorder/remove them. Runtime tries primary selectors followed by ordered hints; positional selectors are only used when a capture has no semantic selector. Ambiguous interactive targets are rejected.
+7. Record and replay site-specific actions, then run two-message validation in Studio. Ready status is saved on the server. Use the web dashboard only for administration, model summaries, tab management, export and API keys.
+8. Generate a scoped API key under API keys. Use the displayed base URL plus /chat/completions.
+
+### Page-aware models and conversation lifecycle
+
+- In Studio, set the actual empty-conversation Home URL (same origin). Capture each element with Any page, Home or In chat scope. Capture alternate selectors on the other page as hints, not by replacing a valid primary. Use the on-page response preview and parent/child selection (arrow keys) to check the complete assistant text. Buttons and known user-message containers are rejected for the response role.
+- A configured Home URL, visible response and distinct scoped composer locators distinguish home and chat states. Sites with indistinguishable states on an unchanged URL should use Any page or explicit distinct locators. SPA route changes cancel capture cleanly; Studio restores on same-origin document navigation. Cross-origin navigation requires a new user authorization.
+- Fresh-chat strategy: keep current conversation, navigate to the configured Home URL, run the captured New chat control/action, or use the site's private-chat control/action. Private mode never silently falls back to normal chat. Capture the optional private-mode indicator (text matched) to verify the site's visible mode. This is not a guarantee of how the website stores conversations.
+- Enable Start fresh for every API request if desired. Per-request overrides: `"webbridge":{"new_chat":true}` or `"webbridge":{"private_chat":true}`. Otherwise the current conversation is retained. Validation starts using the configured strategy, then sends two consecutive test messages.
+- Generation is monitored from the worker using before/after response snapshots rather than a single page-bound request. The worker tracks new and remounted messages across same-origin navigation, removes UI controls from response text, and never retries a potentially submitted message. Stop/Completion markers are preferred; configurable quiet time is a heuristic. Enable Require Stop / Completion signal to fail closed when no explicit completion is observed. Cancel frees the model and UI but does not guarantee stopping generation on the website. Do not retry until the site is idle.
+- Existing models retain their locators; review response previews and recapture any incorrect selectors before validation. Recording an individual action across a full navigation may be interrupted; record distinct steps/actions on the relevant page. Nonstandard editors, iframes, shadow-DOM content, site-specific private modes and arbitrary sites remain compatibility limits.
+
+
+```sh
+curl -N https://YOUR_HOST/webbridge/v1/chat/completions \
+  -H 'Authorization: Bearer wb_api_REPLACE_ME' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"my-model","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+OpenAI-compatible text responses and SSE are supported. Multiple text messages are serialized into a transcript by default; set webbridge.history_mode to append to send only the final user turn to an existing website conversation. Set webbridge.new_chat to true if a new-chat action has been configured. Named recorded workflows can be supplied under webbridge.actions as action-to-value pairs. Do not assume true OpenAI feature parity: multimodal inputs, tool calling, token usage, arbitrary website support and exact system-role semantics are not implemented. Websites can reject synthetic interactions or change markup.
+
+## Security and operation
+
+- Client/API keys are separate server-generated secrets stored as digests, with revocation. Administrator password persists in the protected environment file.
+- Public WebSockets require WSS and an allowed extension ID. Each website permission is explicitly granted in Chrome.
+- Only allowlisted browser commands and saved locator operations are executed; no arbitrary remote JavaScript. No password values are recorded. API keys are scoped to one or all models and rate limited.
+- The extension maintains distinct managed tabs and serialized requests per model. Chrome tabs share cookies within the same Chrome profile. Use separate Chrome profiles/extensions for isolated accounts. After browser restart, reopen and revalidate the model.
+- User-captured ordered hints, selector fallbacks and manual recapture provide repair; no automatic AI repair. Streaming completion can be configured by stop/completion element or a text-stability heuristic. OpenAI SSE cannot retract emitted text; corrections result in an explicit stream error.
+- This is a working beta, not production certification. SQLite is the deployed default, PostgreSQL is supported by SQLAlchemy/migrations but this release's full integration suite was exercised on SQLite. Single backend process only; Redis/distributed coordination, durable idempotency, multi-user RBAC, configurable analytics/log retention, full workflow version history, and comprehensive website compatibility remain future work.
+
+## Tests
+
+`cd backend && pip install -e '.[test]' && alembic upgrade head && pytest`. Dashboard: `cd dashboard && npm install && npm run build`. Extension: run node --check on worker.js, popup.js, agent.js. A real Chromium fixture was exercised for login, popup persistence, WSS, tab creation, visual capture, two-prompt validation, workflow recording/replay, functional health, scoped API, SSE, export and revocation. The v0.4 Studio test additionally covered extension-based creation, on-page capture, primary failure, a captured alternate locator, validation through the alternate, real WSS RTT, and an API request through the alternate. The fixture used a pregranted localhost origin; website permission prompt and third-party production sites require manual verification.
+
+
+### Persian interface and dashboard administration (v0.5.1)
+
+Use the language switch in the web dashboard, extension popup or Studio to select English or Persian. Persian uses RTL layout. Dashboard language is stored locally in the browser; popup and Studio share the extension language preference. Technical identifiers, URLs, credentials, selectors and website response content are not translated. Unrecognized diagnostic messages may remain in English.
+
+The Websites view groups registered models by website origin. Administrators may delete individual models or confirm deletion of all listed models for an origin. This removes WebBridge configuration, not the original website account or chat history. Model deletion attempts to close its managed tab when the client is online and revokes API keys explicitly scoped to that model (including multi-model keys containing it). Unrestricted keys remain unrestricted. A client with dependent models must have those models moved or deleted before it can be deleted. API keys can be permanently deleted independently of revocation. Captured mappings and recorded actions can be removed from model details; this returns the model to draft. Execution logs can be cleared when no execution is active. Creation and capture remain in Studio. Busy models cannot be deleted until execution is finished or cancelled.
+
+
+### Locator diagnostics and Persian typography (v0.5.2)
+
+Test distinguishes an element that is absent, hidden, of the wrong role, or present outside its configured page scope. If it is found outside the saved scope, Studio highlights it and offers Use on all pages; individual locator scopes can also be edited without recapturing. Execution continues to respect saved scope until explicitly changed. Changing scope invalidates prior validation. Input locators can reuse an exact captured data-testid, data-test, aria-label or name when an editor changes HTML tag, provided the target is uniquely matched and a compatible editable control. Other roles keep existing type checks. CSS selectors remain available in collapsible technical details. Persian uses locally bundled Vazirmatn (SIL Open Font License, included with assets), with RTL layout and Persian counts.
+
+### Playground and automatic capture scope (v0.5.3)
+
+The authenticated dashboard Playground sends text messages to ready models over the same execution and SSE streaming path as the public API, using the existing administrator session. It does not create an API credential. Model selection, conversation strategy (configured, new, or private), streaming text, first response time, total time, chunk count and cancellation are available. Clearing the view does not erase the target website conversation. Cancelling the HTTP stream cancels the bridge operation; the website itself may still generate.
+
+Studio defaults to automatic capture scope. The content agent checks saved response mappings, visible message-author markers and known composer mappings before falling back to the configured Home URL. Stable input/send data-testid or data-test anchors can be shared across views, with page-specific alternatives preferred. The user can override scope; existing configurations are preserved. Page state is rechecked even when the URL stays unchanged. Unusual websites with no identifiable state markers may still require manual scope.
+
+Validation alone uses the exact PING/PONG expected output and a short 1.5-second stability window when no stop/completion mapping exists and strict completion is disabled. Normal API and Playground requests keep the configured quiet period. Explicit generation signals are preferred. This accelerated probe is a heuristic, not a guarantee of normal response completion. Validation reports first-text latency and total time.

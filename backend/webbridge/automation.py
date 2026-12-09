@@ -1,0 +1,610 @@
+"""Constrained browser RPC, persistent web models, validation and chat API."""
+import asyncio
+import json
+import re
+import secrets
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from fastapi import Depends, HTTPException, Request, Header
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+from sqlalchemy import text
+from .security import digest_key
+
+class ModelInput(BaseModel):
+    name: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+    client_id: str
+    url: str = Field(max_length=2048)
+
+class CaptureInput(BaseModel):
+    role: str = Field(pattern=r"^(input|send|response|stop|new_chat|completion|private_chat|private_indicator)$")
+
+class ApiKeyInput(BaseModel):
+    name: str = Field(min_length=1,max_length=120)
+    models: list[str] = Field(default_factory=list,max_length=100)
+
+class LocatorHint(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    selectors: list[str] = Field(min_length=1,max_length=12)
+    tag: str = Field(max_length=60)
+    phase: str = Field(default="any",pattern=r"^(any|home|chat)$")
+    expected_text: str | None = Field(default=None,max_length=300)
+    @field_validator("selectors")
+    @classmethod
+    def bounded(cls,v):
+        if any(not x or len(x)>1000 for x in v):raise ValueError("Invalid selector length")
+        return v
+
+class Locator(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    selectors: list[str] = Field(min_length=1,max_length=12)
+    tag: str = Field(max_length=60)
+    phase: str = Field(default="any",pattern=r"^(any|home|chat)$")
+    expected_text: str | None = Field(default=None,max_length=300)
+    role: str = Field(max_length=60)
+    hints: list[LocatorHint] = Field(default_factory=list,max_length=8)
+    @field_validator("selectors")
+    @classmethod
+    def bounded(cls,v):
+        if any(not x or len(x)>1000 for x in v):raise ValueError("Invalid selector length")
+        return v
+
+class RecordedStep(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    operation: str = Field(pattern=r"^(click|fill|key|select|scroll)$")
+    target: Locator
+    value_from: str | None = None
+    key: str | None = None
+    direction: int | None = None
+
+    def clean(self):
+        item={"operation":self.operation,"target":self.target.model_dump()}
+        if self.operation in {"fill","select"}:item["value_from"]="value"
+        if self.operation=="key":
+            if self.key not in {"Enter","Escape","Tab","ArrowDown","ArrowUp"}:raise ValueError("Unsupported key")
+            item["key"]=self.key
+        if self.operation=="scroll":item["direction"]=1 if (self.direction or 1)>0 else -1
+        return item
+
+class SessionConfig(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    home_url: str = Field(max_length=2048)
+    strategy: str = Field(default="current",pattern=r"^(current|home|button|private)$")
+    fresh_each_request: bool = False
+    quiet_seconds: int = Field(default=6,ge=3,le=20)
+    strict_completion: bool = False
+
+def check_session(config,model_url):
+    u=urlsplit(config.home_url);base=urlsplit(model_url)
+    if u.scheme not in {"http","https"} or not u.hostname or u.username or u.password or (u.scheme,u.netloc)!=(base.scheme,base.netloc):
+        raise HTTPException(422,"Home URL must belong to the model website")
+    if config.fresh_each_request and config.strategy=="current":raise HTTPException(422,"Choose a fresh-chat strategy before enabling fresh requests")
+    return config.model_dump()
+
+class ImportInput(ModelInput):
+    elements: dict[str,Locator]
+    version: int = Field(default=1,ge=1)
+    workflows: dict[str,list[RecordedStep]] = Field(default_factory=dict,max_length=50)
+    session: SessionConfig | None = None
+
+class WorkflowInput(BaseModel):
+    action: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",max_length=60)
+
+class ActionInput(BaseModel):
+    value: str = Field(default="",max_length=5000)
+
+class SiteDelete(BaseModel):
+    origin: str = Field(max_length=2048)
+    models: list[str] = Field(min_length=1,max_length=500)
+
+def website_origin(value):
+    try:
+        u=urlsplit(value)
+        if u.scheme not in {"http","https"} or not u.hostname or u.username or u.password:return None
+        port=u.port
+        host=u.hostname
+        if ":" in host:host="["+host+"]"
+        return u.scheme+"://"+host+(":"+str(port) if port and port!={"http":80,"https":443}[u.scheme] else "")
+    except ValueError:return None
+
+class ReassignInput(BaseModel):
+    client_id: str
+
+class ChatOptions(BaseModel):
+    new_chat: bool = False
+    private_chat: bool = False
+    history_mode: str = Field(default="transcript",pattern=r"^(transcript|append)$")
+    actions: dict[str,str] = Field(default_factory=dict,max_length=20)
+
+class ChatInput(BaseModel):
+    model: str
+    messages: list[dict] = Field(min_length=1, max_length=100)
+    stream: bool = False
+    webbridge: ChatOptions = Field(default_factory=ChatOptions)
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+class Bridge:
+    def __init__(self, app, sessions, registry, admin):
+        self.sessions, self.registry = sessions, registry
+        self.pending = {}
+        self.locks = defaultdict(asyncio.Lock)
+        self.events = deque(maxlen=1500)
+        self.key_rate = defaultdict(deque)
+        self.register(app, admin)
+
+    async def event(self, stage, model=None, request_id=None, detail=None):
+        data=dict(id=str(uuid4()),timestamp=now(),stage=stage,model=model,request_id=request_id,detail=detail)
+        self.events.appendleft(data)
+        try:
+            async with self.sessions() as db:
+                await db.execute(text("INSERT INTO execution_events(id,timestamp,stage,model,request_id,detail) VALUES (:id,:timestamp,:stage,:model,:request_id,:detail)"),data)
+                await db.execute(text("DELETE FROM execution_events WHERE id IN (SELECT id FROM execution_events ORDER BY timestamp DESC OFFSET 5000)") if db.bind.dialect.name!="sqlite" else text("DELETE FROM execution_events WHERE id IN (SELECT id FROM execution_events ORDER BY timestamp DESC LIMIT -1 OFFSET 5000)"))
+                await db.commit()
+        except Exception:
+            import logging
+            logging.getLogger("webbridge").exception("Could not persist execution event")
+
+    async def api_access(self,authorization:str=Header(default="")):
+        if not authorization.startswith("Bearer wb_api_") or len(authorization)>200:
+            raise HTTPException(401,"Use a WebBridge API key")
+        digest=digest_key(authorization[7:])
+        async with self.sessions() as db:
+            row=(await db.execute(text("SELECT id,scope FROM api_keys WHERE digest=:digest AND revoked=:revoked"),{"digest":digest,"revoked":False})).first()
+        if not row:raise HTTPException(401,"Invalid or revoked API key")
+        timestamp=time.monotonic();q=self.key_rate[row[0]]
+        while q and timestamp-q[0]>60:q.popleft()
+        if len(q)>=60:raise HTTPException(429,"API key rate limit exceeded")
+        q.append(timestamp)
+        return json.loads(row[1])
+
+    async def get(self, name):
+        async with self.sessions() as db:
+            row = (await db.execute(text("SELECT config FROM web_models WHERE name=:name"), {"name": name})).first()
+        if not row:
+            raise HTTPException(404, "Model not found")
+        return json.loads(row[0])
+
+    async def save(self, m):
+        async with self.sessions() as db:
+            await db.execute(text("INSERT INTO web_models(name,config) VALUES (:name,:config) ON CONFLICT(name) DO UPDATE SET config=excluded.config"), {"name":m["name"],"config":json.dumps(m)})
+            await db.commit()
+
+    async def models(self):
+        async with self.sessions() as db:
+            rows = (await db.execute(text("SELECT config FROM web_models ORDER BY name"))).all()
+        return [json.loads(r[0]) for r in rows]
+
+    def receive(self, client_id, connection, msg):
+        job = self.pending.get(msg.get("id"))
+        if not job or job[0] != client_id or job[1] is not connection:
+            return
+        if job[2].full():
+            if msg.get("type")=="rpc_delta":return
+            while job[2].full():job[2].get_nowait()
+        if msg.get("type") == "rpc_delta":
+            content = msg.get("text")
+            if isinstance(content,str) and len(content) <= 500000:
+                job[2].put_nowait(("delta",content))
+        elif msg.get("type") == "rpc_result":
+            job[2].put_nowait(("result",msg))
+        elif msg.get("type") == "rpc_error":
+            job[2].put_nowait(("error",str(msg.get("error","Browser command failed"))[:500]))
+
+    async def start_session(self,model,private=False):
+        config=model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","strategy":"button" if "new_chat" in model["elements"] or "new_chat" in model.get("workflows",{}) else "current"}
+        strategy="private" if private else config["strategy"]
+        if strategy=="current":raise HTTPException(422,"Configure a fresh-chat strategy in Studio first")
+        if strategy=="private" and not ("private_chat" in model["elements"] or "private_chat" in model.get("workflows",{})):
+            raise HTTPException(422,"Configure a private-chat control or workflow first; normal chat will not be used")
+        if strategy=="button" and not ("new_chat" in model["elements"] or "new_chat" in model.get("workflows",{})):
+            raise HTTPException(422,"Capture a new-chat button or choose Home URL")
+        return await self.rpc(model,"start_session",{"strategy":strategy,"home_url":config["home_url"],"elements":model["elements"],"workflows":model.get("workflows",{})},timeout=35)
+
+    async def rpc(self, model, command, args=None, on_delta=None, timeout=100):
+        client_id = model["client_id"]
+        connection = self.registry.items.get(client_id)
+        if not connection:
+            raise HTTPException(503,"Browser client offline")
+        rid = str(uuid4())
+        started=time.monotonic()
+        queue = asyncio.Queue(maxsize=256)
+        self.pending[rid]=(client_id,connection,queue)
+        await self.event(command+".start",model["name"],rid)
+        try:
+            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
+            async with asyncio.timeout(timeout):
+                while True:
+                    if self.registry.items.get(client_id) is not connection:
+                        raise HTTPException(503,"Browser disconnected during execution")
+                    try:kind,data=await asyncio.wait_for(queue.get(),2)
+                    except TimeoutError:continue
+                    if kind=="error":
+                        raise HTTPException(409,data)
+                    if kind=="delta":
+                        if on_delta: await on_delta(data)
+                        continue
+                    await self.event(command+".done",model["name"],rid,f"{round((time.monotonic()-started)*1000)} ms")
+                    return data.get("result")
+        except TimeoutError:
+            await self.event(command+".timeout",model["name"],rid)
+            raise HTTPException(504,"Browser operation timed out; do not retry submissions blindly")
+        except HTTPException as e:
+            await self.event(command+".failed",model["name"],rid,str(e.detail))
+            raise
+        finally:
+            self.pending.pop(rid,None)
+            try:
+                await connection.socket.send_json({"type":"rpc_cancel","id":rid})
+            except Exception:
+                pass
+
+    def register(self, app, admin):
+        auth=[Depends(admin)]
+        @app.get("/api/models",dependencies=auth)
+        async def list_models():
+            return await self.models()
+
+        @app.post("/api/models",dependencies=auth,status_code=201)
+        async def create_model(payload:ModelInput):
+            try:
+                u=urlsplit(payload.url)
+                if u.scheme not in ("http","https") or not u.hostname or u.username or u.password:
+                    raise ValueError()
+            except ValueError:
+                raise HTTPException(422,"Use an HTTP(S) website URL without credentials")
+            async with self.locks[payload.name]:
+                if any(m["name"]==payload.name for m in await self.models()):
+                    raise HTTPException(409,"Model name already exists")
+                if payload.client_id not in self.registry.items:
+                    raise HTTPException(503,"Connect the extension first")
+                m={**payload.model_dump(),"profile":str(uuid4()),"elements":{},"status":"draft","version":1,"validation":[]}
+                opened=await self.rpc(m,"open",timeout=30)
+                m["tab_id"]=opened.get("tab_id")
+                await self.save(m)
+                return m
+
+        @app.post("/api/models/{name}/open",dependencies=auth)
+        async def open_model(name:str):
+            async with self.locks[name]:
+                m=await self.get(name)
+                opened=await self.rpc(m,"open",timeout=30)
+                if m.get("tab_id")!=opened.get("tab_id"):
+                    m["status"]="draft"
+                m["tab_id"]=opened.get("tab_id")
+                await self.save(m)
+                return m
+
+        @app.post("/api/models/{name}/capture",dependencies=auth)
+        async def capture(name:str,payload:CaptureInput):
+            async with self.locks[name]:
+                m=await self.get(name)
+                locator=Locator.model_validate(await self.rpc(m,"capture",{"role":payload.role},timeout=85)).model_dump()
+                m["elements"][payload.role]=locator
+                m["status"]="draft"
+                m["version"]+=1
+                await self.save(m)
+                return m
+
+        @app.post("/api/models/{name}/validate",dependencies=auth)
+        async def validate(name:str):
+            async with self.locks[name]:
+                m=await self.get(name)
+                if not {"input","send","response"} <= m["elements"].keys():
+                    raise HTTPException(422,"Capture input, send and response elements first")
+                m["status"]="draft"; m["validation"]=[]
+                await self.save(m)
+                for expected in ("PING-731","PONG-842"):
+                    start=now()
+                    try:
+                        deltas=0
+                        async def observe(s):
+                            nonlocal deltas
+                            deltas+=1
+                        result=await self.rpc(m,"chat",{"elements":m["elements"],"prompt":"Reply with exactly: "+expected},on_delta=observe)
+                        passed=result.strip()==expected and bool(deltas)
+                        m["validation"].append({"expected":expected,"actual":result[:200],"started":start,"ended":now(),"stream_events":deltas,"passed":passed})
+                        if not passed: break
+                    except HTTPException as e:
+                        m["validation"].append({"expected":expected,"started":start,"ended":now(),"passed":False,"error":str(e.detail)})
+                        break
+                m["status"]="ready" if len(m["validation"])==2 and all(r["passed"] for r in m["validation"]) else "error"
+                await self.save(m)
+                return m
+
+        @app.get("/api/models/{name}/export",dependencies=auth)
+        async def export(name:str):
+            m=await self.get(name)
+            return {**{k:m[k] for k in ("name","url","elements","version")},"workflows":m.get("workflows",{}), "session":m.get("session")}
+
+        @app.post("/api/models/import",dependencies=auth,status_code=201)
+        async def import_model(data:ImportInput):
+            allowed={"input","send","response","stop","new_chat","completion","private_chat","private_indicator"}
+            if not set(data.elements)<=allowed or any(len(selector)>1000 for loc in data.elements.values() for selector in loc.selectors):
+                raise HTTPException(422,"Unsupported or oversized locator")
+            workflows={}
+            try:
+                for name,steps in data.workflows.items():
+                    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}",name) or not 1<=len(steps)<=50:raise ValueError("Invalid action name or step count")
+                    workflows[name]=[step.clean() for step in steps]
+            except ValueError as e:raise HTTPException(422,str(e))
+            u=urlsplit(data.url)
+            if u.scheme not in ("http","https") or not u.hostname or u.username or u.password:raise HTTPException(422,"Invalid website")
+            async with self.locks[data.name]:
+                if any(m["name"]==data.name for m in await self.models()):raise HTTPException(409,"Model name already exists")
+                if data.client_id not in self.registry.items:raise HTTPException(503,"Connect the target client first")
+                m={"name":data.name,"client_id":data.client_id,"url":data.url,"profile":str(uuid4()),"elements":{k:v.model_dump() for k,v in data.elements.items()},"version":data.version,"status":"draft","validation":[],"workflows":workflows,"session":check_session(data.session,data.url) if data.session else None}
+                opened=await self.rpc(m,"open",timeout=30)
+                m["tab_id"]=opened.get("tab_id")
+                await self.save(m)
+                return m
+
+        @app.post("/api/models/{name}/health",dependencies=auth)
+        async def model_health(name:str):
+            async with self.locks[name]:
+                m=await self.get(name)
+                result=await self.rpc(m,"health",{"elements":m["elements"]},timeout=20)
+                if not {"input","send","response"}<=m["elements"].keys():result["status"]="degraded"
+                if result["status"]!="ready":
+                    m["status"]="error";await self.save(m)
+                return result
+
+        @app.post("/api/models/{name}/close",dependencies=auth)
+        async def close_model(name:str):
+            async with self.locks[name]:
+                m=await self.get(name)
+                await self.rpc(m,"close",timeout=20)
+                m["status"]="draft";m["tab_id"]=None;await self.save(m);return m
+
+        @app.post("/api/models/{name}/reload",dependencies=auth)
+        async def reload_model(name:str):
+            async with self.locks[name]:
+                m=await self.get(name)
+                await self.rpc(m,"reload",timeout=20)
+                m["status"]="draft";await self.save(m);return m
+
+        @app.post("/api/models/{name}/reassign",dependencies=auth)
+        async def reassign(name:str,data:ReassignInput):
+            async with self.locks[name]:
+                m=await self.get(name)
+                if data.client_id not in self.registry.items:raise HTTPException(503,"Target browser is offline")
+                if data.client_id==m["client_id"]:raise HTTPException(422,"Choose a different client")
+                if m["client_id"] in self.registry.items:
+                    try:await self.rpc(m,"close",timeout=10)
+                    except HTTPException:pass
+                m["client_id"]=data.client_id;m["profile"]=str(uuid4());m["status"]="draft";m["validation"]=[]
+                opened=await self.rpc(m,"open",timeout=30)
+                m["tab_id"]=opened.get("tab_id");m["version"]+=1
+                await self.save(m);return m
+
+        async def remove_model(name):
+            if self.locks[name].locked():raise HTTPException(409,"Model is busy. Cancel or wait before deleting.")
+            async with self.locks[name]:
+                m=await self.get(name)
+                tab_closed=False
+                if m["client_id"] in self.registry.items:
+                    try:
+                        await self.rpc(m,"close",timeout=10)
+                        tab_closed=True
+                    except HTTPException:pass
+                async with self.sessions() as db:
+                    rows=(await db.execute(text("SELECT id,scope FROM api_keys WHERE revoked=:revoked"),{"revoked":False})).all()
+                    revoked=0
+                    for row in rows:
+                        if name in json.loads(row.scope):
+                            await db.execute(text("UPDATE api_keys SET revoked=:revoked WHERE id=:id"),{"revoked":True,"id":row.id})
+                            revoked+=1
+                    await db.execute(text("DELETE FROM web_models WHERE name=:name"),{"name":name})
+                    await db.commit()
+                return {"name":name,"tab_closed":tab_closed,"revoked_keys":revoked}
+
+        @app.delete("/api/models/{name}",dependencies=auth)
+        async def delete_model(name:str):
+            return {"status":"deleted",**await remove_model(name)}
+
+        @app.post("/api/sites/delete",dependencies=auth)
+        async def delete_site(data:SiteDelete):
+            origin=website_origin(data.origin)
+            if not origin:raise HTTPException(422,"Invalid website origin")
+            names=sorted(m["name"] for m in await self.models() if website_origin(m["url"])==origin)
+            if not names:raise HTTPException(404,"Website not found")
+            if names!=sorted(set(data.models)):raise HTTPException(409,"Website models changed. Refresh and confirm again.")
+            if any(self.locks[n].locked() for n in names):raise HTTPException(409,"Model is busy. Cancel or wait before deleting.")
+            results=[]
+            for name in names:
+                try:results.append(await remove_model(name))
+                except HTTPException as e:
+                    return {"status":"partial","deleted":results,"error":str(e.detail)}
+            return {"status":"deleted","deleted":results}
+
+        @app.delete("/api/models/{name}/elements/{role}",dependencies=auth)
+        async def delete_element(name:str,role:str):
+            if self.locks[name].locked():raise HTTPException(409,"Model is busy. Cancel or wait before deleting.")
+            async with self.locks[name]:
+                m=await self.get(name)
+                if role not in m["elements"]:raise HTTPException(404,"Element not found")
+                del m["elements"][role]
+                m["status"]="draft";m["validation"]=[];m["version"]+=1
+                await self.save(m);return m
+
+        @app.delete("/api/models/{name}/workflows/{action}",dependencies=auth)
+        async def delete_workflow(name:str,action:str):
+            if self.locks[name].locked():raise HTTPException(409,"Model is busy. Cancel or wait before deleting.")
+            async with self.locks[name]:
+                m=await self.get(name)
+                if action not in m.get("workflows",{}):raise HTTPException(404,"Action not found")
+                del m["workflows"][action]
+                m["status"]="draft";m["validation"]=[];m["version"]+=1
+                await self.save(m);return m
+
+        @app.post("/api/models/{name}/record",dependencies=auth)
+        async def record(name:str,data:WorkflowInput):
+            async with self.locks[name]:
+                m=await self.get(name)
+                steps=await self.rpc(m,"record",timeout=85)
+                if not isinstance(steps,list) or not steps or len(steps)>50:raise HTTPException(422,"No valid recorded actions")
+                cleaned=[]
+                for step in steps:
+                    if step.get("operation") not in {"click","fill","key","select","scroll"}:raise HTTPException(422,"Unsupported recorded operation")
+                    locator=Locator.model_validate(step["target"]).model_dump()
+                    item={"operation":step["operation"],"target":locator}
+                    if item["operation"] in {"fill","select"}:item["value_from"]="value"
+                    if item["operation"]=="key":
+                        if step.get("key") not in {"Enter","Escape","Tab","ArrowDown","ArrowUp"}:raise HTTPException(422,"Unsupported key")
+                        item["key"]=step["key"]
+                    if item["operation"]=="scroll":item["direction"]=1 if step.get("direction",1)>0 else -1
+                    cleaned.append(item)
+                m.setdefault("workflows",{})[data.action]=cleaned;m["version"]+=1
+                m["status"]="draft"
+                await self.save(m);return m
+
+        @app.post("/api/models/{name}/actions/{action}",dependencies=auth)
+        async def run_action(name:str,action:str,data:ActionInput):
+            async with self.locks[name]:
+                m=await self.get(name)
+                steps=m.get("workflows",{}).get(action)
+                if not steps:
+                    if action=="new_chat" and "new_chat" in m["elements"]:steps=[{"operation":"click","target":m["elements"]["new_chat"]}]
+                    else:raise HTTPException(404,"Action not recorded")
+                return await self.rpc(m,"workflow",{"steps":steps,"value":data.value},timeout=60)
+
+        @app.post("/api/events/{request_id}/cancel",dependencies=auth)
+        async def cancel_execution(request_id:str):
+            job=self.pending.get(request_id)
+            if not job:raise HTTPException(404,"Operation is no longer active")
+            while job[2].full():job[2].get_nowait()
+            job[2].put_nowait(("error","Cancelled by administrator; website submission may already have occurred"))
+            return {"status":"cancelling"}
+
+        @app.get("/api/events",dependencies=auth)
+        async def events():
+            async with self.sessions() as db:
+                rows=(await db.execute(text("SELECT timestamp,stage,model,request_id,detail FROM execution_events ORDER BY timestamp DESC LIMIT 200"))).mappings().all()
+            return [{**dict(row),"active":row["request_id"] in self.pending} for row in rows]
+
+        @app.get("/api/keys",dependencies=auth)
+        async def keys():
+            async with self.sessions() as db:
+                rows=(await db.execute(text("SELECT id,name,scope,created_at,revoked FROM api_keys ORDER BY created_at DESC"))).mappings().all()
+            return [{**dict(row),"models":json.loads(row["scope"])} for row in rows]
+
+        @app.post("/api/keys",dependencies=auth,status_code=201)
+        async def create_key(data:ApiKeyInput):
+            existing={m["name"] for m in await self.models()}
+            if not set(data.models)<=existing:raise HTTPException(422,"Unknown model scope")
+            key="wb_api_"+secrets.token_urlsafe(32)
+            item={"id":str(uuid4()),"name":data.name.strip(),"digest":digest_key(key),"scope":json.dumps(data.models),"created_at":now(),"revoked":False}
+            if not item["name"]:raise HTTPException(422,"Key name cannot be blank")
+            async with self.sessions() as db:
+                await db.execute(text("INSERT INTO api_keys(id,name,digest,scope,created_at,revoked) VALUES (:id,:name,:digest,:scope,:created_at,:revoked)"),item)
+                await db.commit()
+            return {"id":item["id"],"name":item["name"],"key":key,"models":data.models}
+
+        @app.post("/api/keys/{key_id}/revoke",dependencies=auth)
+        async def revoke_key(key_id:str):
+            async with self.sessions() as db:
+                result=await db.execute(text("UPDATE api_keys SET revoked=:revoked WHERE id=:id"),{"revoked":True,"id":key_id})
+                await db.commit()
+                if not result.rowcount:raise HTTPException(404,"API key not found")
+            return {"status":"revoked"}
+
+        @app.delete("/api/keys/{key_id}",dependencies=auth)
+        async def delete_key(key_id:str):
+            async with self.sessions() as db:
+                result=await db.execute(text("DELETE FROM api_keys WHERE id=:id"),{"id":key_id})
+                if not result.rowcount:raise HTTPException(404,"API key not found")
+                await db.commit()
+            self.key_rate.pop(key_id,None)
+            return {"status":"deleted"}
+
+        @app.delete("/api/events",dependencies=auth)
+        async def clear_events():
+            if self.pending:raise HTTPException(409,"Operations are active. Cancel or wait before clearing logs.")
+            async with self.sessions() as db:
+                result=await db.execute(text("DELETE FROM execution_events"))
+                await db.commit()
+                return {"status":"deleted","count":result.rowcount}
+
+        @app.get("/v1/models")
+        async def api_models(scope=Depends(self.api_access)):
+            return {"object":"list","data":[{"id":m["name"],"object":"model","owned_by":"webbridge"} for m in await self.models() if m["status"]=="ready" and (not scope or m["name"] in scope)]}
+
+        @app.post("/v1/chat/completions")
+        async def chat(payload:ChatInput,request:Request,scope=Depends(self.api_access)):
+            return await execute_chat(payload,request,scope)
+
+        @app.post("/api/playground/chat",dependencies=auth)
+        async def playground_chat(payload:ChatInput,request:Request):
+            return await execute_chat(payload,request,[])
+
+        async def execute_chat(payload:ChatInput,request:Request,scope):
+            if scope and payload.model not in scope:raise HTTPException(403,"API key cannot access this model")
+            m=await self.get(payload.model)
+            if m["status"]!="ready":
+                raise HTTPException(409,"Model must pass validation")
+            if any(msg.get("role") not in {"system","developer","user","assistant"} or not isinstance(msg.get("content"),str) for msg in payload.messages) or payload.messages[-1].get("role")!="user":
+                raise HTTPException(422,"Only text messages ending in a user message are supported")
+            if len(payload.messages)==1 or payload.webbridge.history_mode=="append":
+                prompt=payload.messages[-1]["content"]
+            else:
+                prompt="Conversation supplied by the API client:\n\n"+"\n\n".join(f"{msg['role'].upper()}: {msg['content']}" for msg in payload.messages)
+            if not prompt.strip() or len(prompt)>50000:
+                raise HTTPException(422,"Invalid prompt length")
+            rid="chatcmpl-"+uuid4().hex
+            created=int(datetime.now(timezone.utc).timestamp())
+            async def execute(on_delta=None):
+                async with self.locks[m["name"]]:
+                    latest=await self.get(m["name"])
+                    if latest["status"]!="ready": raise HTTPException(409,"Model configuration changed")
+                    workflows=latest.get("workflows",{})
+                    requested=dict(payload.webbridge.actions)
+                    config=latest.get("session") or {}
+                    if payload.webbridge.private_chat or payload.webbridge.new_chat or config.get("fresh_each_request"):
+                        await self.start_session(latest,private=payload.webbridge.private_chat)
+                    prepared=[]
+                    for action,value in requested.items():
+                        steps=workflows.get(action)
+                        if not steps and action=="new_chat" and "new_chat" in latest["elements"]:steps=[{"operation":"click","target":latest["elements"]["new_chat"]}]
+                        if not steps or len(value)>5000:raise HTTPException(422,"Unknown or invalid model action: "+action)
+                        prepared.append((steps,value))
+                    for steps,value in prepared:
+                        await self.rpc(latest,"workflow",{"steps":steps,"value":value},timeout=60)
+                    return await self.rpc(latest,"chat",{"elements":latest["elements"],"prompt":prompt},on_delta=on_delta)
+            if not payload.stream:
+                answer=await execute()
+                return {"id":rid,"object":"chat.completion","created":created,"model":m["name"],"choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]}
+            async def stream():
+                q=asyncio.Queue()
+                async def delta(s): await q.put(("delta",s))
+                async def work():
+                    try: await q.put(("done",await execute(delta)))
+                    except Exception as e: await q.put(("error",str(e.detail) if isinstance(e,HTTPException) else "Execution failed"))
+                task=asyncio.create_task(work())
+                sent=""
+                def chunk(content=None,finish=None):
+                    d={"content":content} if content is not None else ({} if finish else {"role":"assistant"})
+                    return "data: "+json.dumps({"id":rid,"object":"chat.completion.chunk","created":created,"model":m["name"],"choices":[{"index":0,"delta":d,"finish_reason":finish}]})+"\n\n"
+                try:
+                    yield chunk()
+                    while True:
+                        try: kind,value=await asyncio.wait_for(q.get(),15)
+                        except TimeoutError:
+                            yield ": heartbeat\n\n"; continue
+                        if kind=="error":
+                            yield "data: "+json.dumps({"error":{"message":value,"type":"browser_error"}})+"\n\n"; break
+                        if not value.startswith(sent):
+                            yield "data: "+json.dumps({"error":{"message":"Website revised already-streamed text","type":"stream_correction"}})+"\n\n"; break
+                        if len(value)>len(sent):
+                            yield chunk(value[len(sent):]); sent=value
+                        if kind=="done":
+                            yield chunk(finish="stop");break
+                    yield "data: [DONE]\n\n"
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task,return_exceptions=True)
+            return StreamingResponse(stream(),media_type="text/event-stream",headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
