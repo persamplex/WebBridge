@@ -1,3 +1,4 @@
+import {readApiJson} from "./api-response";
 import React,{useEffect,useRef,useState} from "react";
 import {t,lang,translateError} from "./i18n";
 
@@ -27,7 +28,7 @@ export function Playground({models,clients,initialModel,onModels}:{models:Model[
    const start=performance.now();let first:number|null=null,chunks=0,answer="",finished=false,done=false;
    try{
      const response=await fetch("./api/playground/chat",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:chosen.name,...(effort?{reasoning_effort:effort}:{}),messages:[{role:"user",content}],stream:true,webbridge:{conversation_id:conversation.current,new_chat:mode==="new",private_chat:mode==="private",history_mode:"append"}}),signal:abort.signal});
-     if(!response.ok){const j=await response.json();throw Error(typeof j.detail==="string"?j.detail:JSON.stringify(j.detail))}
+     if(!response.ok){const j=await readApiJson(response);throw Error(typeof j.detail==="string"?j.detail:JSON.stringify(j.detail))}
      if(!response.body)throw Error("No response stream");
      const reader=response.body.getReader(),decoder=new TextDecoder();let buffer="";
      function consume(line:string){

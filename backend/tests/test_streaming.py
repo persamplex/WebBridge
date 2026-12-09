@@ -21,3 +21,16 @@ def test_live_link():
     assert s.update("[Hel](https://example.com)")=="[Hel"
     assert s.update("[Hello](https://example.com)")=="lo"
     assert s.update("[Hello](https://example.com)",True)=="](https://example.com)"
+
+def test_link_prefix_matches_previous_semantics():
+    import re
+    from webbridge.streaming import live_prefix
+    old = re.compile(r"\]\([^\n]*\)$")
+    for value in ["[a](b)", "[a](b) [c](d)", "[a](b) tail", "first\n[a](b)", "]("*10000+"x", "]("*10000+")"]:
+        assert live_prefix(value)==old.sub("",value)
+
+def test_structured_unicode_prefix():
+    from webbridge.streaming import structured_text_prefix
+    assert structured_text_prefix(r'{"content":"hi \ud83d') == "hi "
+    assert structured_text_prefix(r'{"content":"hi \ud83d\ude00 there"}') == "hi 😀 there"
+    assert structured_text_prefix(r'{"content":"hi \ud83d\u0041"}') == "hi "

@@ -34,6 +34,16 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(jb.ProtocolError):jb.normalize_answer('{"count":"three"}',c)
         with self.assertRaises(jb.ProtocolError):jb.parse_object('{"a":1,"a":2}')
 
+    def test_tool_discovery_policy(self):
+        tools=[{"type":"function","function":{"name":"execute","parameters":{"type":"object"}}}]
+        rows=[{"role":"user","content":"List MCP servers"}]
+        for continuation in (False, True):
+            prompt=jb.prompt(rows,self.config(tools),continuation=continuation)
+            self.assertIn(jb.TOOL_DISCOVERY_POLICY,prompt)
+            self.assertIn('"name":"execute"',prompt)
+        self.assertNotIn(jb.TOOL_DISCOVERY_POLICY,jb.prompt(rows,self.config(tools,"none")))
+        self.assertNotIn(jb.TOOL_DISCOVERY_POLICY,jb.prompt(rows,self.config()))
+
     def test_tool_history(self):
         rows=jb.normalize_messages([{"role":"assistant","content":None,"tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_a","content":"result"}])
         self.assertEqual(rows[-1]["tool_call_id"],"call_a")

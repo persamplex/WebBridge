@@ -64,7 +64,7 @@ def create_app(settings: Settings | None = None):
         if not request.url.path.startswith("/v1/"):
             return await http_exception_handler(request,exc)
         message=str(exc.detail)
-        code="invalid_model_response" if message.startswith("Structured response") else {401:"invalid_api_key",403:"access_denied",404:"model_not_found",429:"rate_limit_exceeded",422:"invalid_request",409:"browser_error",503:"browser_offline",504:"timeout"}.get(exc.status_code,"server_error")
+        code="model_not_validated" if "not ready. Open WebBridge Model Studio" in message else "invalid_model_response" if message.startswith("Structured response") else {401:"invalid_api_key",403:"access_denied",404:"model_not_found",429:"rate_limit_exceeded",422:"invalid_request",409:"browser_error",503:"browser_offline",504:"timeout"}.get(exc.status_code,"server_error")
         return JSONResponse(status_code=exc.status_code,headers=exc.headers,content={"error":{"message":message,"type":"invalid_request_error" if exc.status_code<500 else "server_error","param":None,"code":code},"detail":message})
 
     @app.exception_handler(RequestValidationError)
@@ -249,5 +249,11 @@ def create_app(settings: Settings | None = None):
         @app.get("/downloads/webbridge-extension.zip", include_in_schema=False)
         async def download_extension():
             return FileResponse(static_root / "downloads/webbridge-extension.zip", media_type="application/zip", filename="webbridge-extension.zip")
-        app.mount("/", StaticFiles(directory=static_root, html=True), name="dashboard")
+        class DashboardStatic(StaticFiles):
+            async def get_response(self,path,scope):
+                response=await super().get_response(path,scope)
+                if path in ("",".","index.html") or response.headers.get("content-type","").startswith("text/html"):
+                    response.headers["Cache-Control"]="no-store, max-age=0"
+                return response
+        app.mount("/", DashboardStatic(directory=static_root, html=True), name="dashboard")
     return app

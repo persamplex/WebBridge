@@ -64,8 +64,12 @@ class Studio:
             if u.scheme not in {"http","https"} or not u.hostname or u.username or u.password:
                 raise HTTPException(422,"Unsupported website URL")
             async with b.locks[d.name]:
-                if any(m["name"]==d.name for m in await b.models()):
+                existing=await b.models()
+                if any(m["name"]==d.name for m in existing):
                     raise HTTPException(409,"Model ID already exists")
+                from .automation import website_origin
+                if data.get("provider_mode") is True and any(m["client_id"]==client_id and not m.get("account_profile") and website_origin(m["url"])==website_origin(d.url) for m in existing):
+                    raise HTTPException(409,"Website profile already exists")
                 m={"name":d.name,"url":d.url,"client_id":client_id,"profile":str(uuid4()),"tab_id":d.tab_id,"elements":{},"workflows":{},"status":"draft","version":1,"validation":[]}
                 await b.save(m)
                 await b.event("studio.create",m["name"])
@@ -93,9 +97,46 @@ class Studio:
             if m["client_id"]!=client_id:raise HTTPException(403,"Model belongs to another browser")
             if b.registry.items.get(client_id) is not connection:raise HTTPException(401,"Browser disconnected")
             if op=="bind":
-                m["tab_id"]=int(data["tab_id"]);m["status"]="draft";m["validation"]=[];m["version"]+=1
+                m["tab_id"]=int(data["tab_id"])
+                if data.get("provider_mode") is not True:
+                    m["status"]="draft";m["validation"]=[];m["version"]+=1
                 await b.save(m);return m
             if data.get("version")!=m["version"]:raise HTTPException(409,"Model changed. Reload the studio.")
+            if op in {"variant_save","variant_delete","variant_validate"}:
+                from .providers import activation_steps,variant_for
+                variant_id=data.get("variant","")
+                if not isinstance(variant_id,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}",variant_id):
+                    raise HTTPException(422,"Invalid website model ID")
+                variants=m.setdefault("variants",{})
+                if op=="variant_save":
+                    if len(variants)>=100 and variant_id not in variants:raise HTTPException(422,"Too many website models")
+                    variants[variant_id]={"steps":activation_steps(data.get("steps")),"status":"draft"}
+                elif op=="variant_delete":
+                    variants.pop(variant_id,None)
+                    from sqlalchemy import text
+                    async with b.sessions() as db:
+                        rows=(await db.execute(text("SELECT id,scope FROM api_keys WHERE revoked=:revoked"),{"revoked":False})).all()
+                        import json
+                        for row in rows:
+                            if name+"/"+variant_id in json.loads(row.scope):
+                                await db.execute(text("UPDATE api_keys SET revoked=:revoked WHERE id=:id"),{"revoked":True,"id":row.id})
+                        await db.commit()
+                else:
+                    if m["status"]!="ready":raise HTTPException(409,"Validate shared website elements first")
+                    variant=variant_for(m,variant_id,ready=False)
+                    variant["status"]="draft";await b.save(m)
+                    try:
+                        await b.rpc(m,"workflow",{"steps":variant["steps"],"value":"","action":"activate_model","reasoning_preset":True,"allow_recovery":False},timeout=120)
+                        count=0
+                        async def observe(s):
+                            nonlocal count
+                            count+=1
+                        result=await b.rpc(m,"chat",{"elements":m["elements"],"prompt":"Reply with exactly: MODEL-731","validation_expected":"MODEL-731","allow_recovery":False},on_delta=observe)
+                        if not isinstance(result,str) or result.strip()!="MODEL-731" or not count:raise HTTPException(409,"Website model validation failed")
+                        variant.update(status="ready",validated_version=m["version"])
+                    except Exception:
+                        variant["status"]="error";await b.save(m);raise
+                await b.save(m);return m
             if op=="fallback":
                 config=RuleConfig.model_validate(data["fallback"])
                 for rule in config.rules:

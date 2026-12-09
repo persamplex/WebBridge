@@ -379,7 +379,7 @@
  function sendTarget(args){
    const loc=args.elements?.send;if(!loc)throw Error("Missing locator");
    const input=find(args.elements.input);
-   const usable=e=>actionMatch(e,"send",true)&&!knownStopIcon(e,args.elements.stop)&&!stopIdentity(e);
+   const usable=e=>actionMatch(e,"send",true)&&!isStopState(e,args);
    const groups=[loc,...(loc.hints||[])].filter(g=>!g.phase||g.phase==="any"||g.phase===context||context==="any");
    const strong=s=>!/^body\s*>/.test(s)&&!/^[a-z][a-z0-9-]*\[role=["']button["']\]$/i.test(s)&&(/\.(?:[^.\s]+)|#|\[(?:data-testid|data-test|aria-label|title|name)=/.test(s));
    for(let p=input.parentElement,depth=0;p&&depth<7&&p!==document.body;p=p.parentElement,depth++){
@@ -393,7 +393,7 @@
      }
    }
    const e=find(loc);
-   if(!usable(e))throw Error("Send target is a Stop control or protected");
+   if(!usable(e))throw Error("Send target rejected: "+JSON.stringify({label:actionLabel(e),id:e.id,classes:e.getAttribute("class"),disabled:!!e.disabled,stopIdentity:stopIdentity(e),sendIdentity:sendIdentity(e),stopIcon:knownStopIcon(e,args.elements.stop),sendIcon:knownStopIcon(e,args.elements.send),stopState:isStopState(e,args),actionMatch:actionMatch(e,"send",true)}));
    return e;
  }
  function stopControl(args){
@@ -406,6 +406,7 @@
    try{
      const match=resolve(args.elements.stop),e=match.matches[0];
      if(!named(e)){
+       if(sendIdentity(e))return null;
        const stopIcon=knownStopIcon(e,args.elements.stop);
        const sendIcon=knownStopIcon(e,args.elements.send);
        if(stopIcon&&!sendIcon)return active(e)?e:null;
@@ -541,15 +542,26 @@
    const bytes=new TextEncoder().encode(normalizedComposer(text));
    return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
  }
- async function composerHashMatches(input,prompt){
-   const expected=await composerDigest(prompt);
-   // WebCrypto may be unavailable on non-secure HTTP pages. Exact comparison
-   // remains equally strict; never silently accept an unverified message.
-   if(expected===null)return composerMatches(input,prompt);
-   const values=composerValues(input);
-   for(const v of values)if(await composerDigest(v)===expected)return true;
-   return false;
+ async function composerCheck(input,prompt){
+   const expected=normalizedComposer(prompt);
+   const values=composerValues(input).map(normalizedComposer);
+   const actual=values.find(v=>v===expected)??values[0]??"";
+   const canonical=v=>v.normalize("NFC").replace(/[\u200B\uFEFF]/g,"").replace(/\s+/gu," ").trim();
+   const exact=actual===expected;
+   const equivalent=canonical(actual)===canonical(expected);
+   let count=0,first=-1,samples=[];
+   for(let i=0;i<Math.max(expected.length,actual.length);i++){
+     if(expected[i]===actual[i])continue;
+     count++;if(first<0)first=i;
+     if(samples.length<8)samples.push([i,expected.charCodeAt(i)||null,actual.charCodeAt(i)||null]);
+   }
+   const allowed=exact|| (actual.trim().length>0 && (equivalent || (actual.length===expected.length && count<=Math.min(32,Math.max(1,Math.floor(expected.length*0.001))))));
+   const detail={allowed,exact,equivalent,expected:expected.length,actual:actual.length,first_difference:first,differing_positions:count,samples,expected_hash:await composerDigest(expected),actual_hash:await composerDigest(actual)};
+   if(!exact)console.warn("WebBridge composer verification",detail);
+   if(!allowed)throw Error("Composer verification failed; message not sent "+JSON.stringify(detail));
+   return detail;
  }
+ async function composerHashMatches(input,prompt){return (await composerCheck(input,prompt)).allowed}
  async function prepare(args){
    context=phaseFor(args);
    const started=performance.now(),input=find(args.elements.input),baseline=snapshot(args),snapshotMs=Math.round(performance.now()-started);
@@ -565,11 +577,16 @@
    await sleep(150);
    context=phaseFor(args);
    let current=find(args.elements.input);
-   const firstMatch=await composerHashMatches(current,args.prompt);
+   await composerCheck(current,args.prompt);
    await sleep(150);
    context=phaseFor(args);current=find(args.elements.input);
-   if(!firstMatch||!await composerHashMatches(current,args.prompt))throw Error(composerMismatch(current,args.prompt)+" · method="+insertMethod);
-   return {...baseline,insert_method:insertMethod,prepare_ms:Math.round(performance.now()-started),snapshot_ms:snapshotMs,paste_ms:Math.round(performance.now()-pasteStart)};
+   const verification=await composerCheck(current,args.prompt);
+   return {...baseline,verification,insert_method:insertMethod,prepare_ms:Math.round(performance.now()-started),snapshot_ms:snapshotMs,paste_ms:Math.round(performance.now()-pasteStart)};
+ }
+ function isStopState(e,args){
+   if(stopIdentity(e)||e.matches(".is-generating,[data-state=generating]"))return true;
+   if(sendIdentity(e))return false;
+   return knownStopIcon(e,args.elements.stop)&&!knownStopIcon(e,args.elements.send);
  }
  function knownStopIcon(e,loc){
    if(!loc)return false;
@@ -581,18 +598,18 @@
    for(let i=0;i<35;i++){
      context=phaseFor(args);let e;
      try{e=sendTarget(args)}catch(err){lastError=err.message}
-     if(e&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!stopIdentity(e)&&!knownStopIcon(e,args.elements.stop)&&!e.closest('[inert]')&&getComputedStyle(e).pointerEvents!=='none'){
+     if(e&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!isStopState(e,args)&&!e.closest('[inert]')&&getComputedStyle(e).pointerEvents!=='none'){
        // Resolve again immediately before clicking. A framework may have swapped
        // the icon/control after filling the composer. Never acknowledge a vanished target.
        let current;try{current=sendTarget(args)}catch(err){lastError=err.message;await sleep(100);continue}
        if(current!==e||!e.isConnected){await sleep(100);continue}
        const input=find(args.elements.input);
-       if(!await composerHashMatches(input,args.prompt))throw Error(composerMismatch(input,args.prompt));
+       const verification=await composerCheck(input,args.prompt);
        if(!input.isConnected||!e.isConnected||sendTarget(args)!==e||find(args.elements.input)!==input)throw Error("Composer or Send control changed during verification; message not sent");
        if(stopControl(args))throw Error("Website is still generating; message not sent");
-       if(!composerMatches(input,args.prompt))throw Error(composerMismatch(input,args.prompt));
+       await composerCheck(input,args.prompt);
        e.click();
-       return {submitted:true};
+       return {submitted:true,verification};
      }
      await sleep(100);
    }

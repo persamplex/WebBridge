@@ -1,3 +1,4 @@
+import {readApiJson} from "./api-response";
 import React,{useEffect,useState} from "react";
 import {t,translateError} from "./i18n";
 
@@ -12,7 +13,7 @@ export function Profiles({models,clients,refresh,openModel}:{models:Model[];clie
  useEffect(()=>{if(!models.some(m=>m.name===selected))setSelected(models[0]?.name||"");if(!models.some(m=>m.name===source))setSource(models[0]?.name||"")},[models,selected,source]);
  useEffect(()=>{if(current)setConfig(current.recovery?{...defaults(),...current.recovery,steps:[...current.recovery.steps]}:defaults())},[selected,current?.version]);
  useEffect(()=>{if(!clients.some(c=>c.id===client&&c.status==="connected"))setClient(clients.find(c=>c.status==="connected")?.id||"")},[clients,client]);
- async function call(path:string,method:string,body:unknown){const r=await fetch("./api/"+path,{method,credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw Error(typeof j.detail==="string"?j.detail:JSON.stringify(j.detail));return j}
+ async function call(path:string,method:string,body:unknown){const r=await fetch("./api/"+path,{method,credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});const j=await readApiJson(r);if(!r.ok)throw Error(typeof j.detail==="string"?j.detail:JSON.stringify(j.detail));return j}
  async function save(e:React.FormEvent){e.preventDefault();if(!current||busy||!config.steps.length)return;
    if(config.enabled&&config.steps.includes("clear_site_data")&&!confirm(t("Allow recovery to clear this website’s cookies and data? This may sign you out and affect other tabs.")))return;
    setBusy(true);setError("");setNotice("");

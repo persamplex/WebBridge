@@ -4,6 +4,9 @@ const el=id=>document.getElementById(id);
 el("language").textContent=WB_I18N.lang==="fa"?"EN":"فا";
 el("language").onclick=async()=>{await toggle();location.reload()};
 let latestVersion=null;
+el("version").textContent="v"+chrome.runtime.getManifest().version;
+function connectionVisible(show){el("connection").hidden=!show;el("settings").setAttribute("aria-expanded",String(show))}
+function nextStep(){el("nextStep").textContent=t(!connected?"Connect to your server to start.":!siteOrigin?"Open a website to build a model.":"Choose a website to capture and validate a model.")}
 let dirty=false,first=true,activeTab=null,siteOrigin=null,activeURL=null,connected=false,launching=false;
 function render(s){
  connected=s.status==="connected";
@@ -16,25 +19,27 @@ function render(s){
  document.querySelector(".wave").classList.toggle("live",connected);
  el("connect").textContent=connected?t("Reconnect"):t("Connect");
  el("disconnect").disabled=!connected&&s.status!=="connecting";
- el("allow").disabled=!connected||!siteOrigin;
- el("openSite").disabled=!connected;
- if(first){first=false;el("connection").hidden=connected}
+ el("allow").disabled=launching||!connected||!siteOrigin;
+ el("openSite").disabled=launching||!connected;
+ if(first){first=false;connectionVisible(!connected)}
+ nextStep();
  if(s.error)el("error").textContent=error(s.error);
+
 }
 async function send(m){try{const r=await chrome.runtime.sendMessage(m);if(r?.state)render(r.state);if(r?.error)throw Error(r.error);return r}catch(e){el("error").textContent=error(e.message);return null}}
 function updatePanel(){try{const u=new URL(el("address").value);if(["https:","http:"].includes(u.protocol))el("panel").href=u.href}catch{}}
 function draft(){dirty=true;updatePanel();chrome.storage.local.set({draftAddress:el("address").value,draftKey:el("key").value}).catch(()=>{})}
-el("settings").onclick=()=>{el("connection").hidden=!el("connection").hidden};
+el("settings").onclick=()=>{connectionVisible(el("connection").hidden)};
 el("address").addEventListener("input",draft);el("key").addEventListener("input",draft);
 el("show").onclick=()=>{const show=el("key").type==="password";el("key").type=show?"text":"password";el("show").textContent=show?t("Hide"):t("Show")};
 el("connect").onclick=async()=>{el("error").textContent="";if(!el("key").value.trim()){el("error").textContent=t("Enter your client key.");return}await send({type:"connect",address:el("address").value.trim(),key:el("key").value.trim()})};
 el("disconnect").onclick=()=>send({type:"disconnect"});
-chrome.runtime.onMessage.addListener(m=>{if(m.type==="state"){const was=connected;render(m.state);if(!was&&connected)el("connection").hidden=true}});
-send({type:"settings"}).then(r=>{if(!dirty){el("address").value=r?.address||globalThis.WEBBRIDGE_DEFAULT_SERVER;el("key").value=r?.key||"";updatePanel()}if(!r)el("connection").hidden=false});
-async function site(){try{const [tab]=await chrome.tabs.query({active:true,currentWindow:true});const u=new URL(tab.url);if(!["http:","https:"].includes(u.protocol))throw Error();activeTab=tab.id;activeURL=u.href;siteOrigin=u.origin+"/*";el("site").textContent=u.hostname;const granted=await chrome.permissions.contains({origins:[siteOrigin]});el("access").textContent=granted?t("Access granted"):t("Permission required");el("access").classList.toggle("granted",granted);el("allow").firstChild.textContent=granted?t("Open model studio "):t("Allow & open studio ");el("allow").disabled=!connected}catch{el("site").textContent=t("Open a website first");el("allow").disabled=true;siteOrigin=null}}
+chrome.runtime.onMessage.addListener(m=>{if(m.type==="state"){const was=connected;render(m.state);if(!was&&connected){connectionVisible(false);el("error").textContent=""}else if(was&&!connected)connectionVisible(true)}});
+send({type:"settings"}).then(r=>{if(!dirty){el("address").value=r?.address||globalThis.WEBBRIDGE_DEFAULT_SERVER;el("key").value=r?.key||"";updatePanel()}if(!r)connectionVisible(true)});
+async function site(){try{const [tab]=await chrome.tabs.query({active:true,currentWindow:true});const u=new URL(tab.url);if(!["http:","https:"].includes(u.protocol))throw Error();activeTab=tab.id;activeURL=u.href;siteOrigin=u.origin+"/*";el("site").textContent=u.hostname;const granted=await chrome.permissions.contains({origins:[siteOrigin]});el("access").textContent=granted?t("Access granted"):t("Permission required");el("access").classList.toggle("granted",granted);el("allow").firstChild.textContent=granted?t("Open model studio "):t("Allow & open studio ");el("allow").disabled=launching||!connected}catch{el("site").textContent=t("Open a website first");el("allow").disabled=true;siteOrigin=null;el("access").textContent=t("Not granted")}finally{nextStep()}}
 async function startStudio(url,tabId){
  if(launching)return;
- launching=true;el("error").textContent="";
+ launching=true;el("allow").disabled=true;el("openSite").disabled=true;el("error").textContent="";
  const id=crypto.randomUUID(),origin=new URL(url).origin+"/*";
  try{
    if(!connected)throw Error("Connect to WebBridge first");
@@ -49,7 +54,7 @@ async function startStudio(url,tabId){
    el("allow").firstChild.textContent=t("Opening Studio… ");
    el("error").textContent=t("Permission granted. Opening the builder on your website.");
    window.close();
- }catch(e){el("error").textContent=error(e.message);launching=false;await site()}
+ }catch(e){el("error").textContent=error(e.message);launching=false;el("openSite").disabled=launching||!connected;await site()}
 }
 el("allow").onclick=()=>{if(siteOrigin&&activeURL)void startStudio(activeURL,activeTab)};
 

@@ -376,7 +376,7 @@ function studioRequest(operation,data={}){
 async function studioFromTab(sender,m){
  const tabId=sender.tab.id, tab=await chrome.tabs.get(tabId),u=new URL(tab.url);
  if(!studioTabs.has(tabId)||new URL(sender.url).origin!==u.origin||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Studio is not authorized on this tab");
- if(!["list","create","import","bind","element","workflow","validate","session","fallback","cancel_validation"].includes(m.operation))throw Error("Unsupported studio operation");
+ if(!["list","create","import","bind","element","workflow","validate","session","fallback","cancel_validation","variant_save","variant_delete","variant_validate"].includes(m.operation))throw Error("Unsupported studio operation");
  const data=m.data||{};
  if(m.operation==="list"){
    const bindings=await chrome.storage.session.get(null);
@@ -397,7 +397,7 @@ async function studioFromTab(sender,m){
    const old=await chrome.storage.session.get(null);
    if(Object.entries(old).some(([k,v])=>k.startsWith("profile_")&&k!==key&&v===tabId))throw Error("Tab already assigned to another model");
    if([...jobs.values()].some(j=>j.tab===tabId||j.tab===old[key]))throw Error("Tab is busy");
-   const result=await studioRequest("bind",{name:model.name,tab_id:tabId});await chrome.storage.session.set({[key]:tabId});return result;
+   const result=await studioRequest("bind",{name:model.name,tab_id:tabId,provider_mode:data.provider_mode===true});await chrome.storage.session.set({[key]:tabId});return result;
  }
  if((await chrome.storage.session.get(key))[key]!==tabId)throw Error("Attach this tab to the model first");
  if(m.operation!=="cancel_validation"&&[...jobs.values()].some(j=>j.tab===tabId))throw Error("Tab is busy");
@@ -558,11 +558,12 @@ async function runChat(job,args,reply){
    checkJob(job);try{job.inserting=true;baseline=await agentCall(job,"chat_prepare",args);break}catch(e){if(!/not found|Missing locator|Receiving end|message port|Input unavailable/i.test(e.message))throw e;await pause(250)}finally{job.inserting=false}
  }
  if(!baseline)throw Error("Input not found on current page. Capture a Home or In-chat hint.");
- reply("rpc_progress",{phase:"input_ready",reasoning:"",stop:false,elapsed_ms:Date.now()-started,prepare_ms:baseline.prepare_ms,paste_ms:baseline.paste_ms,snapshot_ms:baseline.snapshot_ms,chars:args.prompt.length,insert_method:baseline.insert_method});
+ reply("rpc_progress",{phase:"input_ready",reasoning:"",stop:false,elapsed_ms:Date.now()-started,prepare_ms:baseline.prepare_ms,paste_ms:baseline.paste_ms,snapshot_ms:baseline.snapshot_ms,chars:args.prompt.length,insert_method:baseline.insert_method,verification:baseline.verification});
  reply("rpc_progress",{phase:"sending",reasoning:"",stop:false});
  const sendStarted=Date.now();
  job.submissionAttempted=true;
- try{await agentCall(job,"chat_submit",args,false)}catch(e){
+ let submittedResult;
+ try{submittedResult=await agentCall(job,"chat_submit",args,false)}catch(e){
    if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message)){
      // These agent errors are emitted before the click, not after it.
      if(/message not sent|Send control not found or disabled|Missing locator|Input unavailable/i.test(e.message))job.submissionAttempted=false;
@@ -571,7 +572,7 @@ async function runChat(job,args,reply){
    // The click may have navigated the document; never submit a second time.
  }
  job.submitted=true;job.submitAt=Date.now();
- reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,elapsed_ms:Date.now()-sendStarted});
+ reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,elapsed_ms:Date.now()-sendStarted,verification:submittedResult?.verification});
  let last="",changed=Date.now(),sawStop=false,lastError="",reasoning="",progressKey="";
  const oldReasoning=new Map();for(const r of baseline.reasoning||[])oldReasoning.set(r.text,(oldReasoning.get(r.text)||0)+1);
  const oldCounts=new Map();for(const r of baseline.responses)oldCounts.set(r.text,(oldCounts.get(r.text)||0)+1);
@@ -627,7 +628,7 @@ async function runChat(job,args,reply){
    if(exactProbe&&!snap.thinking&&!snap.stopNamed&&Date.now()-changed>1500)return last;
    if(last&&!snap.thinking&&!stopping&&(explicitDone||!args.session?.strict_completion)&&Date.now()-changed>waitMs)return last;
    if(!last&&!snap.thinking&&!stopping&&Date.now()-started>noResponseMs)throw Error("No new assistant response detected. Recapture the response container in In-chat view.");
-   await pause(250);
+   await pause(75);
  }
  throw Error("Response did not finish in time. "+(lastError||(args.session?.strict_completion?"Required completion signal was not observed. Check Stop/Completion mapping.":"Check Stop/Completion mapping and response preview.")));
 }
