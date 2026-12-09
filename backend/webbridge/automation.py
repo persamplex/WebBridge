@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Request, Header
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from sqlalchemy import text
 from .security import digest_key
 
@@ -139,11 +139,58 @@ class RecoveryConfig(BaseModel):
             raise ValueError("Invalid recovery steps")
         return v
 
+class RuleCondition(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    kind: str = Field(pattern=r"^(exists|missing|no_response|send_failed|response_failed|generating|response_received)$")
+    selector: str = Field(default="",max_length=1000)
+    seconds: int = Field(default=6,ge=1,le=90)
+    negate: bool = False
+    @field_validator("selector")
+    @classmethod
+    def selector_safe(cls,v):
+        if "\x00" in v:raise ValueError("Invalid selector")
+        return v
+
+class RuleGroup(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    operator: str = Field(default="and",pattern=r"^(and|or)$")
+    negate: bool = False
+    conditions: list[RuleCondition] = Field(min_length=1,max_length=8)
+
+class FallbackRule(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    name: str = Field(min_length=1,max_length=80)
+    enabled: bool = True
+    stage: str = Field(default="waiting",pattern=r"^(before_send|waiting|failure)$")
+    operator: str = Field(default="and",pattern=r"^(and|or)$")
+    groups: list[RuleGroup] = Field(min_length=1,max_length=6)
+    actions: list[str] = Field(default_factory=lambda:["error"],min_length=1,max_length=4)
+    error: str = Field(default="Fallback rule matched",max_length=300)
+    @field_validator("actions")
+    @classmethod
+    def allowed_actions(cls,v):
+        if len(set(v))!=len(v) or any(x not in {"reload","home","clear_site_data","error","stop"} for x in v):
+            raise ValueError("Invalid fallback actions")
+        return v
+
+class RuleConfig(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    enabled: bool = False
+    rules: list[FallbackRule] = Field(default_factory=list,max_length=20)
+    @model_validator(mode="after")
+    def bounded_conditions(self):
+        conditions=[c for r in self.rules for g in r.groups for c in g.conditions]
+        if len(conditions)>120:raise ValueError("Too many fallback conditions")
+        if any(c.kind in {"exists","missing"} and not c.selector.strip() for c in conditions):raise ValueError("Element condition requires a selector")
+        return self
+
 class ProfileInput(BaseModel):
     name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}$")
     client_id: str
+    account: bool = False
 
 class ChatOptions(BaseModel):
+    account: str | None = Field(default=None,max_length=80)
     new_chat: bool = False
     private_chat: bool = False
     history_mode: str = Field(default="transcript",pattern=r"^(transcript|append)$")
@@ -255,7 +302,7 @@ class Bridge:
         await self.event(command+".start",model["name"],rid)
         stop_generation=False
         try:
-            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"recovery":model.get("recovery") or {},"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
+            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"recovery":model.get("recovery") or {},"fallback":model.get("fallback") or {},"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
             async with asyncio.timeout(timeout):
                 while True:
                     if self.registry.items.get(client_id) is not connection:
@@ -322,7 +369,9 @@ class Bridge:
             async with self.locks[payload.name]:
                 if any(m["name"]==payload.name for m in await self.models()):raise HTTPException(409,"Model name already exists")
                 if payload.client_id not in self.registry.items:raise HTTPException(503,"Connect the target client first")
-                m={"name":payload.name,"url":source["url"],"client_id":payload.client_id,"profile":str(uuid4()),"source_model":source.get("source_model") or name,"tab_id":None,"elements":source["elements"],"workflows":source.get("workflows",{}),"session":source.get("session"),"recovery":RecoveryConfig().model_dump(),"status":"draft","version":1,"validation":[]}
+                if payload.account and any(x["client_id"]==payload.client_id and website_origin(x["url"])==website_origin(source["url"]) for x in await self.models()):
+                    raise HTTPException(409,"Choose a separate connected Chrome profile for this account")
+                m={"account_profile":payload.account,"name":payload.name,"url":source["url"],"client_id":payload.client_id,"profile":str(uuid4()),"source_model":source.get("source_model") or name,"tab_id":None,"elements":source["elements"],"workflows":source.get("workflows",{}),"session":source.get("session"),"recovery":RecoveryConfig().model_dump(),"fallback":RuleConfig().model_dump(),"status":"draft","version":1,"validation":[]}
                 await self.save(m)
                 await self.event("profile.create",m["name"],detail="Cloned configuration; browser data not copied")
                 return m
@@ -441,6 +490,8 @@ class Bridge:
             async with self.locks[name]:
                 m=await self.get(name)
                 if data.client_id not in self.registry.items:raise HTTPException(503,"Target browser is offline")
+                if m.get("account_profile") and any(x["name"]!=name and x["client_id"]==data.client_id and website_origin(x["url"])==website_origin(m["url"]) for x in await self.models()):
+                    raise HTTPException(409,"Choose a separate connected Chrome profile for this account")
                 if data.client_id==m["client_id"]:raise HTTPException(422,"Choose a different client")
                 if m["client_id"] in self.registry.items:
                     try:await self.rpc(m,"close",timeout=10)
@@ -613,6 +664,12 @@ class Bridge:
         async def execute_chat(payload:ChatInput,request:Request,scope,playground=False):
             if scope and payload.model not in scope:raise HTTPException(403,"API key cannot access this model")
             m=await self.get(payload.model)
+            if payload.webbridge.account and payload.webbridge.account!="default":
+                target=await self.get(payload.webbridge.account)
+                if not target.get("account_profile") or (target.get("source_model") or target["name"])!=(m.get("source_model") or m["name"]) or website_origin(target["url"])!=website_origin(m["url"]):
+                    raise HTTPException(422,"Account does not belong to this model")
+                if scope and target["name"] not in scope:raise HTTPException(403,"API key cannot access this account")
+                m=target
             if m["status"]!="ready":
                 raise HTTPException(409,"Model must pass validation")
             if any(msg.get("role") not in {"system","developer","user","assistant"} or not isinstance(msg.get("content"),str) for msg in payload.messages) or payload.messages[-1].get("role")!="user":
@@ -653,7 +710,7 @@ class Bridge:
                         await self.start_session(latest,private=payload.webbridge.private_chat)
                     for steps,value in prepared:
                         await self.rpc(latest,"workflow",{"steps":steps,"value":value},timeout=60)
-                    return await self.rpc(latest,"chat",{"elements":latest["elements"],"prompt":prompt,"include_reasoning":include_reasoning,"allow_recovery":True},on_delta=on_delta,on_progress=on_progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") else 100)
+                    return await self.rpc(latest,"chat",{"elements":latest["elements"],"prompt":prompt,"include_reasoning":include_reasoning,"allow_recovery":True},on_delta=on_delta,on_progress=on_progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") or (latest.get("fallback") or {}).get("enabled") else 100)
             if not payload.stream:
                 reasoning=""
                 async def observe(progress):

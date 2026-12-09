@@ -29,24 +29,6 @@ el("connect").onclick=async()=>{el("error").textContent="";if(!el("key").value.t
 el("disconnect").onclick=()=>send({type:"disconnect"});
 chrome.runtime.onMessage.addListener(m=>{if(m.type==="state"){const was=connected;render(m.state);if(!was&&connected)el("connection").hidden=true}});
 send({type:"settings"}).then(r=>{if(!dirty){el("address").value=r?.address||globalThis.WEBBRIDGE_DEFAULT_SERVER;el("key").value=r?.key||"";updatePanel()}if(!r)el("connection").hidden=false});
-async function renderRecovery(){
- const button=el("recoveryPermission");button.disabled=!activeURL||!siteOrigin;
- if(!activeURL||!siteOrigin)return;
- const key="recovery_allow_"+new URL(activeURL).origin;
- const allowed=(await chrome.storage.local.get(key))[key]&&await chrome.permissions.contains({permissions:["browsingData"]});
- button.textContent=t(allowed?"Disable site-data recovery":"Allow site-data recovery");
-}
-el("recoveryPermission").onclick=async()=>{
- if(!activeURL||!siteOrigin)return;
- const key="recovery_allow_"+new URL(activeURL).origin;
- try{
-   if((await chrome.storage.local.get(key))[key]&&await chrome.permissions.contains({permissions:["browsingData"]})){await chrome.storage.local.remove(key);await renderRecovery();return}
-   if(!confirm(t("Allow automatic cookie and site-data deletion for this website? Other tabs and subdomains may be affected.")))return;
-   // Permission is optional; if the popup closes during Chrome's prompt, reopen it to finish enabling.
-   if(!await chrome.permissions.request({permissions:["browsingData"]}))return;
-   await chrome.storage.local.set({[key]:true});await renderRecovery();
- }catch(e){el("error").textContent=error(e.message)}
-};
 async function site(){try{const [tab]=await chrome.tabs.query({active:true,currentWindow:true});const u=new URL(tab.url);if(!["http:","https:"].includes(u.protocol))throw Error();activeTab=tab.id;activeURL=u.href;siteOrigin=u.origin+"/*";el("site").textContent=u.hostname;const granted=await chrome.permissions.contains({origins:[siteOrigin]});el("access").textContent=granted?t("Access granted"):t("Permission required");el("access").classList.toggle("granted",granted);el("allow").firstChild.textContent=granted?t("Open model studio "):t("Allow & open studio ");el("allow").disabled=!connected}catch{el("site").textContent=t("Open a website first");el("allow").disabled=true;siteOrigin=null}}
 async function startStudio(url,tabId){
  if(launching)return;
@@ -73,6 +55,6 @@ el("choose").onclick=()=>{el("choosebox").hidden=!el("choosebox").hidden;if(!el(
 el("openSite").onclick=()=>{try{const u=new URL(el("website").value.trim());if(!["https:","http:"].includes(u.protocol)||u.username||u.password)throw Error("Enter a valid HTTP(S) website URL.");void startStudio(u.href,null)}catch(e){el("error").textContent=error(e.message)}};
 
 
-site().then(renderRecovery);
+site();
 
 })();

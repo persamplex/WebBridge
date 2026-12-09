@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from .automation import Locator, RecordedStep, SessionConfig, check_session, now
+from .automation import Locator, RecordedStep, SessionConfig, RuleConfig, check_session, now
 
 ROLES={"input","send","response","stop","new_chat","completion","private_chat","private_indicator","reasoning"}
 
@@ -96,6 +96,14 @@ class Studio:
                 m["tab_id"]=int(data["tab_id"]);m["status"]="draft";m["validation"]=[];m["version"]+=1
                 await b.save(m);return m
             if data.get("version")!=m["version"]:raise HTTPException(409,"Model changed. Reload the studio.")
+            if op=="fallback":
+                config=RuleConfig.model_validate(data["fallback"])
+                for rule in config.rules:
+                    for group in rule.groups:
+                        for condition in group.conditions:
+                            if condition.kind in {"exists","missing"} and not condition.selector.strip():raise HTTPException(422,"Element condition requires a selector")
+                m["fallback"]=config.model_dump();m["version"]+=1
+                await b.save(m);await b.event("fallback.configure",name);return m
             if op=="session":
                 m["session"]=check_session(SessionConfig.model_validate(data["session"]),m["url"])
                 m["version"]+=1;m["status"]="draft";m["validation"]=[]

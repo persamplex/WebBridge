@@ -27,6 +27,7 @@
  @font-face{font-family:Vazirmatn;src:url("fonts/Vazirmatn.woff2") format("woff2");font-weight:100 900;font-display:swap}
  html[dir=rtl],html[dir=rtl] body{font-family:Vazirmatn,Tahoma,sans-serif;font-size:13px;line-height:1.75}html[dir=rtl] button,html[dir=rtl] select{font-family:inherit;font-weight:550}html[dir=rtl] .element-title{font-size:13px;font-weight:650}html[dir=rtl] .sub,html[dir=rtl] .group-top{font-size:11px;line-height:1.7}html[dir=rtl] .notice{font-size:12px;line-height:1.8}html[dir=rtl] h2{font-size:18px;font-weight:650}html[dir=rtl] .btn{font-size:11px;padding:6px 9px}html[dir=rtl] .footer{font-size:10px;font-weight:400}.scope-warning{border-inline-start:3px solid #e6bd77!important}.test-result{padding:9px 10px;margin-top:8px;border:1px solid #345266;border-radius:8px;background:#0d1928;font-size:11px;line-height:1.65}.test-result strong{font-weight:650;display:block}.test-result p{font-size:11px;margin:4px 0}.ok-result strong{color:#74dfc4}.scope-result{border-color:#9c7948}.scope-result strong{color:#f2d293}.fail-result{border-color:#975763}.fail-result strong{color:#ffb5bd}.scope-button{margin-top:5px;width:100%;border-color:#9c7948}.group-scope{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:7px 0;font-size:11px;color:#a8bed0}.group-scope select{width:125px;height:29px;font-size:11px}.selector-details{font-size:11px;color:#9eb6c8;margin:7px 0}.selector-details summary{cursor:pointer}.selector-details code{white-space:pre-wrap;max-height:100px!important;direction:ltr;text-align:left}.phase-summary{margin:5px 0;color:#9cd8cd}.footer-local:before{content:"● ";color:#75d8c0}
  .preset-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:9px 0}.preset-card{padding:9px;border:1px solid #344d60;background:#142337;border-radius:9px;display:flex;flex-direction:column;gap:5px}.preset-card strong{font-size:12px}.preset-card .btn{width:100%}.preset-code{display:block;direction:ltr;text-align:left;background:#0d1928;border:1px solid #344d60;border-radius:7px;padding:8px;margin:5px 0 15px;font-size:11px;overflow-wrap:anywhere}
+ .studio-menu{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:12px 0}.studio-menu .btn{white-space:normal;min-height:36px;font-size:10px}.studio-menu .active{border-color:#65e4c6;background:#21443f;color:#95f2d9}.rule-panel{padding:12px;border:1px solid #30445a;border-radius:11px;background:#142236;margin:9px 0}.rule-panel h3{margin-bottom:6px}.rule-panel input:not([type=checkbox]),.rule-panel select{width:100%;margin:5px 0}.rule-heading{display:flex;align-items:center;gap:6px;min-width:0}.rule-heading>input,.rule-heading>select,.rule-heading>b,.rule-heading>span:not(.rule-number){flex:1;min-width:0}.rule-number{display:grid;place-items:center;flex-shrink:0;width:24px;height:24px;background:#213a49;border-radius:6px;color:#8ee4d0}.rule-group{border:1px solid #426075;border-radius:9px;padding:8px;margin:9px 0}.rule-condition{border-inline-start:2px solid #597d90;border-radius:5px;background:#0f1b2b;padding:7px;margin:7px 0}.rule-toggle{display:flex!important;align-items:center;gap:7px;margin:7px 0;font-size:11px}.rule-toggle input{width:15px;height:15px;accent-color:#65e4c6;flex-shrink:0}.danger-link{color:#f8a6ad;border-color:#704852}.mapping-delete{display:flex;justify-content:flex-end;margin-top:8px}.rule-order{font-size:11px;color:#a9c2d4;margin:8px 0}.permission-state{margin:10px 0;color:#83dfc8}.rule-panel .row{flex-wrap:wrap}
  @keyframes appear{from{opacity:0;transform:translateY(7px) scale(.99)}to{opacity:1;transform:translateY(0) scale(1)}}@keyframes pulse{50%{opacity:.5}}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
  `;
  root.append(style);
@@ -36,6 +37,7 @@
  const $=id=>document.getElementById(id);
  $("language").textContent=WB_I18N.lang==="fa"?"EN":"فا";$("language").onclick=async()=>{if(busy)return;await toggle();location.reload()};
  const roles=[["input",t("Message input"),true],["send",t("Send button"),true],["response",t("Assistant response"),true],["reasoning",t("Visible reasoning"),false],["stop",t("Stop generation"),false],["completion",t("Completion indicator"),false],["new_chat",t("New chat"),false],["private_chat",t("Private chat"),false],["private_indicator",t("Private mode indicator"),false]];
+ let activeMenu="mapping",ruleDraft=null,recoveryAllowed=false;
  let model=null,models=[],busy=false,results={},openGroups=new Set(),draftName="",actionName="",actionValue="",importFile=null;
  let lastPhasePoll=0,lastModelPoll=0,currentURL=pageURL.href,capturePhase="auto",polling=false,sessionDraft=null,validationRequest=false,livePhase=null;
  function phaseText(phase){return t(phase==="home"?"Home":phase==="chat"?"In chat":"Any page")}
@@ -65,7 +67,7 @@
      if(model&&!busy&&Date.now()-lastModelPoll>5000){
        lastModelPoll=Date.now();const list=await send("list"),fresh=list.find(x=>x.name===model.name);
        if(!fresh){model=null;models=list;results={};sessionDraft=null;note(t("Model not found"));render()}
-       else if(fresh.version!==model.version){model=fresh;results={};sessionDraft=null;note(t("Model changed. Reload the studio."));render()}
+       else if(fresh.version!==model.version){model=fresh;ruleDraft=null;results={};sessionDraft=null;note(t("Model changed. Reload the studio."));render()}
      }
      if(model&&(model.status==="validating"||(!$("cancelValidation").hidden))){
        const fresh=(await send("list")).find(x=>x.name===model.name);
@@ -79,7 +81,7 @@
  async function run(label,fn){if(busy)return;note();progress(label);try{await fn()}catch(e){note(error(e.message||String(e)),true)}finally{if(model?.status==="validating")progress(model.validation_stage||"Validating…");else progress("")}}
  function heading(title,desc){const d=el("div");d.append(el("h2","",title),el("p","",desc));return d}
  async function refresh(){models=await send("list");if(model){model=models.find(x=>x.name===model.name)||null}else{model=models.find(x=>x.attached)||null}if(model){try{livePhase=await send("local_phase",{session:config(),elements:model.elements})}catch{}}if(model?.status==="validating"){busy=true;$("busy").hidden=false;$("busyText").textContent=stageText(model.validation_stage||"Validating…");$("cancelValidation").hidden=false}render()}
- async function setModel(m){model=m;results={};sessionDraft=null;openGroups.clear();await refresh()}
+ async function setModel(m){model=m;ruleDraft=null;activeMenu="mapping";results={};sessionDraft=null;openGroups.clear();await refresh()}
  async function saveElement(role,loc){model=await send("element",{name:model.name,version:model.version,role,locator:loc});results={...results,[role]:null};note(t("Saved to server"))}
  async function pick(role,hint=false){
    await run(hint?"Capture alternative element…":"Capture "+role+"…",async()=>{
@@ -120,6 +122,59 @@
    card.append(box);
  }
  function formatNum(n){return WB_I18N.lang==="fa"?Number(n).toLocaleString("fa-IR"):String(n)}
+ function ruleSelect(items,value,change){
+   const select=el("select");for(const [id,label] of items)select.append(new Option(t(label),id));select.value=value;select.disabled=busy;select.onchange=()=>change(select.value);return select;
+ }
+ function ruleInput(value,placeholder,change,type="text"){
+   const input=el("input");input.type=type;input.value=String(value??"");input.placeholder=t(placeholder);input.disabled=busy;if(type==="number"){input.min=1;input.max=90}input.oninput=()=>change(type==="number"?Number(input.value):input.value);return input;
+ }
+ function toggleRow(label,value,change){const row=el("label","rule-toggle"),input=el("input");input.type="checkbox";input.checked=!!value;input.disabled=busy;input.onchange=()=>change(input.checked);row.append(input,el("span","",t(label)));return row}
+ const conditionKinds=[["exists","Element visible"],["missing","Element absent or hidden"],["no_response","No response after seconds"],["send_failed","Send failed"],["response_failed","Response failed"],["generating","Website generating"],["response_received","Response received"]];
+ const actionKinds=[["reload","Reload current page"],["home","Return to Home URL"],["clear_site_data","Clear cookies and site data"],["stop","Stop generation"],["error","Return custom error"]];
+ const newCondition=()=>({kind:"no_response",selector:"",seconds:6,negate:false});
+ function renderRecoverySettings(view){
+   const card=el("div","rule-panel");card.append(el("h3","",t("Site recovery permission")),el("p","",t("Allow automatic deletion of this site’s data after a failed request. This may sign you out and affect other tabs.")),el("p","permission-state",t(recoveryAllowed?"Permission enabled":"Permission disabled")));
+   card.append(btn(t(recoveryAllowed?"Disable site-data recovery":"Allow site-data recovery"),async()=>{
+     try{
+       if(!recoveryAllowed){
+         if(!confirm(t("Allow automatic cookie and site-data deletion for this website? Other tabs and subdomains may be affected.")))return;
+         const allowed=await chrome.permissions.request({permissions:["browsingData"]});
+         if(!allowed)throw Error(t("Browser permission not granted"));
+       }
+       recoveryAllowed=(await send("recovery_permission",{enabled:!recoveryAllowed})).allowed;render();
+     }catch(e){note(e.message,true)}
+   },"btn wide"));
+   card.append(el("p","sub",t("Only the selected browser account and website are affected. Shared-domain cookies may affect other tabs.")));view.append(card);
+ }
+ function renderRules(view){
+   if(!ruleDraft)ruleDraft=structuredClone(model.fallback||{enabled:false,rules:[]});
+   const intro=el("div","rule-panel");intro.append(el("h3","",t("Fallback rules")),el("p","",t("First matching rule runs once per request. Rules abort the current request; messages are never automatically resent.")),toggleRow("Enable fallback rules",ruleDraft.enabled,v=>ruleDraft.enabled=v));
+   const bar=el("div","row");bar.append(btn(t("Add rule"),()=>{if(ruleDraft.rules.length>=20)return;ruleDraft.rules.push({name:"Rule "+(ruleDraft.rules.length+1),enabled:true,stage:"waiting",operator:"and",groups:[{operator:"and",negate:false,conditions:[newCondition()]}],actions:["error"],error:"No response in time"});render()}),btn(t("Save rules"),()=>run(t("Saving settings…"),async()=>{
+     for(const r of ruleDraft.rules){if(!r.name.trim()||!r.actions.length||r.groups.some(g=>g.conditions.some(c=>["exists","missing"].includes(c.kind)&&!c.selector.trim())))throw Error(t("Complete every rule before saving"))}
+     model=await send("fallback",{name:model.name,version:model.version,fallback:ruleDraft});ruleDraft=structuredClone(model.fallback);note(t("Fallback rules saved"))
+   }),"btn primary"));intro.append(bar);view.append(intro);
+   ruleDraft.rules.forEach((rule,ri)=>{
+     const card=el("div","rule-panel");const head=el("div","rule-heading");head.append(el("span","rule-number",String(ri+1)),ruleInput(rule.name,"Rule name",v=>rule.name=v),btn("↑",()=>{if(ri){[ruleDraft.rules[ri-1],ruleDraft.rules[ri]]=[rule,ruleDraft.rules[ri-1]];render()}}),btn(t("Delete"),()=>{ruleDraft.rules.splice(ri,1);render()},"btn danger-link"));card.append(head,toggleRow("Enabled",rule.enabled,v=>rule.enabled=v));
+     card.append(el("label","","WHEN"),ruleSelect([["before_send","Before sending"],["waiting","Waiting for response…"],["failure","On failure"]],rule.stage,v=>rule.stage=v));
+     card.append(el("label","",t("Combine groups")),ruleSelect([["and","AND · All"],["or","OR · Any"]],rule.operator,v=>rule.operator=v));
+     rule.groups.forEach((group,gi)=>{
+       const g=el("div","rule-group");const gh=el("div","rule-heading");gh.append(el("b","",t("Condition group")+" "+(gi+1)),btn(t("Delete"),()=>{if(rule.groups.length>1){rule.groups.splice(gi,1);render()}},"btn danger-link"));g.append(gh,ruleSelect([["and","AND · All"],["or","OR · Any"]],group.operator,v=>group.operator=v),toggleRow("NOT · Negate group",group.negate,v=>group.negate=v));
+       group.conditions.forEach((c,ci)=>{
+         const row=el("div","rule-condition");const top=el("div","rule-heading");top.append(ruleSelect(conditionKinds,c.kind,v=>{c.kind=v;render()}),btn("×",()=>{if(group.conditions.length>1){group.conditions.splice(ci,1);render()}},"btn danger-link"));row.append(top);
+         if(["exists","missing"].includes(c.kind)){
+           const field=ruleInput(c.selector,"CSS selector",v=>c.selector=v);field.dir="ltr";row.append(field);
+           const captureRow=el("div","row");captureRow.append(btn(t("Capture element"),()=>run(t("Capture alternative element…"),async()=>{const selected=await tools.capture("condition");const selector=selected.selectors.find(x=>!x.startsWith("body > "))||selected.selectors[0];if(!selector)throw Error("Missing locator");c.selector=selector;note(t("Element found"))})),btn(t("Test"),async()=>{try{const snap=await send("local_rule_snapshot",{elements:model.elements,session:config(),fallback:{enabled:true,rules:[{...rule,enabled:true}]}});const state=snap.selectorStates?.[c.selector];note(state===true?t("Element found"):state===false?t("Element absent or hidden"):t("Invalid selector"),state!==true)}catch(e){note(e.message,true)}}));row.append(captureRow);
+         }else if(c.kind==="no_response"){row.append(ruleInput(c.seconds,"seconds short",v=>c.seconds=v,"number"))}
+         row.append(toggleRow("NOT",c.negate,v=>c.negate=v));g.append(row);
+       });
+       g.append(btn(t("Add condition"),()=>{if(group.conditions.length<8){group.conditions.push(newCondition());render()}},"btn wide"));card.append(g);
+     });
+     card.append(btn(t("Add group"),()=>{if(rule.groups.length<6){rule.groups.push({operator:"and",negate:false,conditions:[newCondition()]});render()}},"btn wide"),el("label","",t("Actions")));
+     for(const [id,label] of actionKinds)card.append(toggleRow(label,rule.actions.includes(id),v=>{rule.actions=v?[...rule.actions,id]:rule.actions.filter(x=>x!==id);render()}));
+     const order=el("div","rule-order");for(const [i,id] of rule.actions.filter(x=>x!=="error"&&x!=="stop").entries()){const line=el("div","rule-heading");line.append(el("span","",String(i+1)+". "+t(actionKinds.find(a=>a[0]===id)[1])),btn("↑",()=>{const at=rule.actions.indexOf(id);if(at>0){[rule.actions[at-1],rule.actions[at]]=[rule.actions[at],rule.actions[at-1]];render()}}));order.append(line)}card.append(order);
+     card.append(el("label","",t("Error message")),ruleInput(rule.error,"Error message",v=>rule.error=v));view.append(card);
+   });
+ }
  function render(){
   const view=$("view");const body=panel.querySelector(".body"),scroll=body.scrollTop;view.replaceChildren();requestAnimationFrame(()=>{body.scrollTop=scroll});
   if(!model){
@@ -130,6 +185,13 @@
     return;
   }
   const header=el("div","modelhead");const info=el("div");info.append(el("span","eyebrow",t("MODEL / ")+model.name),el("h2","",t("Element mapping")));header.append(info,el("span","pill "+model.status,WB_I18N.lang==="fa"?t(model.status):model.status.toUpperCase()));view.append(header,el("p","site",pageURL.hostname+" · v"+model.version));
+  const menu=el("div","studio-menu");
+  for(const [id,label] of [["mapping","Element mapping"],["rules","Fallback rules"],["settings","Studio settings"]]){
+    const b=btn(t(label),async()=>{activeMenu=id;if(id==="settings")try{recoveryAllowed=(await send("recovery_permission")).allowed}catch(e){note(e.message,true)}render()},"btn "+(activeMenu===id?"active":""));menu.append(b)
+  }
+  view.append(menu);
+  if(activeMenu==="rules"){renderRules(view);return}
+  if(activeMenu==="settings"){renderRecoverySettings(view);return}
   const settings=sessionDraft||config();
   const phase=el("div","phase-card");phase.append(el("h3","",t("Page & conversation setup")),el("p","",t("WebBridge detects the current page automatically. You can override the scope if needed.")));
   const phaseRow=el("div","phase-row"),phaseSelect=el("select");for(const [v,optionLabel] of [["auto",t("Automatic (recommended)")],["any",t("Any page")],["home",t("Home")],["chat",t("In chat")]])phaseSelect.append(new Option(optionLabel,v));phaseSelect.value=capturePhase;phaseSelect.disabled=busy;phaseSelect.onchange=()=>capturePhase=phaseSelect.value;phaseRow.append(el("span","sub",t("Capture scope")),phaseSelect);phase.append(phaseRow,el("p","phase-summary",t("Current page")+": "+phaseText(currentPhase())));
@@ -145,13 +207,14 @@
   const required=roles.filter(r=>r[2]&&model.elements[r[0]]).length;
   const pr=el("div","progress"),bar=el("span");bar.style.width=(required/3*100)+"%";pr.append(bar);view.append(pr,el("p","",formatNum(required)+t(" of 3 required elements captured · Select a row to inspect hints.")));
   const quick=el("div","row");quick.style.marginTop="8px";
-  quick.append(btn(t("Test all"),async()=>{if(busy)return;let count=0;for(const [r] of roles){if(!model.elements[r])continue;try{const x=await tools.testLocator(model.elements[r],null,false);results[r]={ok:true,...x};if(!x.scopeMismatch)count++}catch(e){results[r]={ok:false,error:e.message}}}note(t("Matching elements in current scope")+": "+formatNum(count));render()}),btn(t("Reload"),()=>run(t("Refreshing model…"),refresh)),btn(t("Change model"),()=>{model=null;results={};render()}));view.append(quick);
+  quick.append(btn(t("Test all"),async()=>{if(busy)return;let count=0;for(const [r] of roles){if(!model.elements[r])continue;try{const x=await tools.testLocator(model.elements[r],null,false);results[r]={ok:true,...x};if(!x.scopeMismatch)count++}catch(e){results[r]={ok:false,error:e.message}}}note(t("Matching elements in current scope")+": "+formatNum(count));render()}),btn(t("Reload"),()=>run(t("Refreshing model…"),refresh)),btn(t("Change model"),()=>{model=null;ruleDraft=null;activeMenu="mapping";results={};render()}));view.append(quick);
   for(const [role,label,required] of roles){
     const loc=model.elements[role],res=results[role];const card=el("div","element"+(res?.ok===false?" fail":res?.scopeMismatch?" scope-warning":res?.ok?" good":loc?" mapped":""));
     const row=el("div","element-head"),title=el("div");const titleText=el("div","element-title");titleText.append(el("span","dot"),document.createTextNode(label));title.append(titleText,el("div","sub",loc?formatNum(1+(loc.hints?.length||0))+t(" saved locators · ")+[...new Set([loc,...(loc.hints||[])].map(g=>t(g.phase||"any")))].join(" / ")+(res?.scopeMismatch?t(" · Scope mismatch"):res?.ok?t(" · Tested"):res?.ok===false?t(" · Failed"):t(" · Saved")):required?t("Required"):t("Optional")));row.append(title,btn(loc?t("Recapture"):t("Capture"),()=>pick(role),loc?"btn":"btn primary"));card.append(row);
     if(loc){
      const controls=el("div","row");controls.append(btn(t("Test"),()=>test(role)),btn(t("+ Hint"),()=>pick(role,true)),btn(openGroups.has(role)?t("Hide hints"):t("Hints"),()=>{openGroups.has(role)?openGroups.delete(role):openGroups.add(role);render()}));card.append(controls);
-     if(res)showResult(role,res,card)
+     if(res)showResult(role,res,card);
+     const deleteRow=el("div","mapping-delete");deleteRow.append(btn(t("Delete element"),()=>{if(confirm(t("Remove all locators for ")+label+"?"))void run(t("Removing element…"),()=>saveElement(role,null))},"btn danger-link"));card.append(deleteRow);
      if(role==="reasoning")card.append(el("p","sub",t("Capture only the visible reasoning text, not the entire chat turn. Optional if the site exposes recognizable reasoning elements.")));
      if(role==="stop")card.append(el("p","sub",t("Recognizable Stop controls are detected automatically. Map the actual Stop button while generating if needed.")));
      if(role==="response")card.append(el("p","sub",t("Select the complete assistant text. Use ↑ / ↓ while capturing to adjust the container.")));
@@ -160,9 +223,10 @@
        const g=el("div","group"),top=el("div","group-top");top.append(el("span","",(i?t("Hint ")+i:t("Primary locator"))+" · "+t(group.phase||"any")),btn(t("Test"),()=>test(role,i)));g.append(top);
        const scopeRow=el("div","group-scope"),select=el("select");for(const value of ["any","home","chat"])select.append(new Option(t(value),value));select.value=group.phase||"any";select.disabled=busy;select.setAttribute("aria-label",t("Saved scope"));select.onchange=()=>setScope(role,i,select.value);scopeRow.append(el("span","",t("Saved scope")),select);g.append(scopeRow);
        const details=el("details","selector-details");details.append(el("summary","",t("Technical selectors")),el("code","",group.selectors.join("\n")));g.append(details);if(group.expected_text)g.append(el("p","sub",t("Expected text: ")+group.expected_text));
+       if(!i&&loc.hints?.length){g.append(btn(t("Remove primary"),()=>{if(!confirm(t("Remove primary and promote first alternative?")))return;void run(t("Saving hints…"),async()=>{const copy=structuredClone(model.elements[role]),h=copy.hints.shift();await saveElement(role,{...h,role,hints:copy.hints})})},"btn danger-link"))}
        if(i){const r=el("div","row");r.append(btn(t("Promote"),()=>changeHint(role,i,"primary")),btn("↑",()=>changeHint(role,i,"up")),btn(t("Remove"),()=>changeHint(role,i,"remove")));g.append(r)}card.append(g)
       });
-      card.append(btn(t("Clear element"),()=>{if(confirm(t("Remove all locators for ")+label+"?"))void run(t("Removing element…"),()=>saveElement(role,null))},"link"));
+
      }
     }
     view.append(card)

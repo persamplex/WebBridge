@@ -187,6 +187,14 @@ async function rpc(ws,m){
     job.chatArgs=m.args;
     try{const result=await runChat(job,m.args,reply);reply("rpc_result",{result});return}
     catch(e){
+      if(job.ruleFired)throw e;
+      if(m.args?.allow_recovery&&m.args.fallback?.enabled&&!job.cancelled){
+        const failure=(!job.submissionAttempted||/Send control not found or disabled/.test(e.message))?"send_failed":/No new assistant response|Response did not finish/.test(e.message)?"response_failed":null;
+        if(failure){
+          let snap;try{snap=await agentCall(job,"chat_snapshot",m.args)}catch{}
+          await checkFallback(job,m.args,reply,"failure",snap,{failure,elapsed:job.submitAt?Date.now()-job.submitAt:0,answer:job.lastAnswer||""});
+        }
+      }
       const config=m.args?.recovery;
       const eligible=m.args?.allow_recovery&&config?.enabled&&!job.cancelled&&socket===job.ws&&
        ((!job.submissionAttempted&&config.on_send_failure&&/Input not found|Input unavailable|Missing locator|Send control not found|Element not found/i.test(e.message))||
@@ -227,7 +235,7 @@ function studioRequest(operation,data={}){
 async function studioFromTab(sender,m){
  const tabId=sender.tab.id, tab=await chrome.tabs.get(tabId),u=new URL(tab.url);
  if(!studioTabs.has(tabId)||new URL(sender.url).origin!==u.origin||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Studio is not authorized on this tab");
- if(!["list","create","import","bind","element","workflow","validate","session","cancel_validation"].includes(m.operation))throw Error("Unsupported studio operation");
+ if(!["list","create","import","bind","element","workflow","validate","session","fallback","cancel_validation"].includes(m.operation))throw Error("Unsupported studio operation");
  const data=m.data||{};
  if(m.operation==="list"){
    const bindings=await chrome.storage.session.get(null);
@@ -259,6 +267,15 @@ async function studioFrame(sender,m){
  const frameURL=new URL(sender.url), expected=new URL(frameURL.searchParams.get("site"));
  if(!studioTabs.has(tabId)||expected.origin!==u.origin||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Studio is not authorized on this tab");
  const data=m.data||{};
+ if(m.operation==="recovery_permission"){
+   const key="recovery_allow_"+u.origin;
+   if(data.enabled===false)await storage.remove(key);
+   if(data.enabled===true){
+     if(!await chrome.permissions.contains({permissions:["browsingData"]}))throw Error("Browser permission not granted");
+     await storage.set({[key]:true});
+   }
+   return {allowed:!!(await storage.get(key))[key]&&await chrome.permissions.contains({permissions:["browsingData"]})};
+ }
  if(m.operation==="current_page")return {url:tab.url,busy:[...jobs.values()].some(j=>j.tab===tabId)};
  if(["frame_ready","visibility","resize","move","close"].includes(m.operation)){
    if(m.operation==="frame_ready")frameReady.add(tabId);
@@ -267,8 +284,13 @@ async function studioFrame(sender,m){
    if(m.operation==="move"&&(!Number.isFinite(data.dx)||!Number.isFinite(data.dy)))throw Error("Invalid frame position");
    return chrome.tabs.sendMessage(tabId,{type:"studio_host",operation:m.operation,data},{frameId:0});
  }
- if(["local_capture","local_test","local_record","local_workflow","local_phase"].includes(m.operation)){
+ if(["local_capture","local_test","local_record","local_workflow","local_phase","local_rule_snapshot"].includes(m.operation)){
    if([...jobs.values()].some(j=>j.tab===tabId))throw Error("Browser operation in progress");
+   if(m.operation==="local_rule_snapshot"){
+     const result=await chrome.tabs.sendMessage(tabId,{type:"agent_command",command:"chat_snapshot",args:data},{frameId:0});
+     if(result?.error)throw Error(result.error);
+     return result?.result;
+   }
    const hiding=["local_capture","local_record"].includes(m.operation);
    if(hiding)await chrome.tabs.sendMessage(tabId,{type:"studio_host",operation:"visibility",data:{visible:false}},{frameId:0});
    try{
@@ -379,6 +401,10 @@ async function runChat(job,args,reply){
  const started=Date.now(),deadline=started+90000;
  const noResponseMs=args.allow_recovery&&args.recovery?.enabled?Math.max(10000,Math.min(90000,(args.recovery.no_response_seconds||55)*1000)):55000;
  let baseline;
+ if(args.allow_recovery&&args.fallback?.enabled){
+   const initial=await agentCall(job,"chat_snapshot",args);
+   await checkFallback(job,args,reply,"before_send",initial,{elapsed:0,answer:""});
+ }
  // Wait for dynamic composer; preparation can be retried only before submission.
  while(Date.now()<started+10000){
    checkJob(job);try{baseline=await agentCall(job,"chat_prepare",args);break}catch(e){if(!/not found|Missing locator|Receiving end|message port|Input unavailable/i.test(e.message))throw e;await pause(250)}
@@ -389,7 +415,7 @@ async function runChat(job,args,reply){
    if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
    // The click may have navigated the document; never submit a second time.
  }
- job.submitted=true;
+ job.submitted=true;job.submitAt=Date.now();
  let last="",changed=Date.now(),sawStop=false,lastError="",reasoning="",progressKey="";
  const oldReasoning=new Map();for(const r of baseline.reasoning||[])oldReasoning.set(r.text,(oldReasoning.get(r.text)||0)+1);
  const oldCounts=new Map();for(const r of baseline.responses)oldCounts.set(r.text,(oldCounts.get(r.text)||0)+1);
@@ -414,6 +440,8 @@ async function runChat(job,args,reply){
      if(seen.get(r.text)>(oldCounts.get(r.text)||0))newRows.push(r.text);
    }
    const t=newRows.at(-1);
+   // Exact validation response in a newly added/changed author-marked turn is a valid probe.
+
    // A rendered answer can be replaced, shortened, or temporarily removed.
    // Send cumulative snapshots; the dashboard may replace previous text.
    const next=t||"";
@@ -429,6 +457,8 @@ async function runChat(job,args,reply){
    const progress={reasoning:args.include_reasoning?reasoning:"",phase:snap.thinking?"thinking":last?"responding":snap.stop?"generating":"waiting",stop:!!snap.stop};
    const key=JSON.stringify(progress);
    if(key!==progressKey){progressKey=key;reply("rpc_progress",progress)}
+   job.lastAnswer=last;
+   if(args.allow_recovery&&args.fallback?.enabled)await checkFallback(job,args,reply,"waiting",snap,{elapsed:Date.now()-job.submitAt,answer:last});
    if(snap.thinking)changed=Date.now();
    const stopping=!!snap.stop;sawStop=sawStop||stopping;
    const complete=!!snap.complete&&(snap.doc!==baseline.doc||snap.complete!==baseline.complete||sawStop&&!stopping);
@@ -438,6 +468,7 @@ async function runChat(job,args,reply){
    const exactProbe=/^(PING-731|PONG-842)$/.test(args.validation_expected||"")&&last.trim()===args.validation_expected;
    const explicitDone=(complete||sawStop)&&!stopping;
    const waitMs=explicitDone?1400:exactProbe&&!args.session?.strict_completion&&!args.elements.stop&&!args.elements.completion?1500:quiet;
+   if(exactProbe&&!snap.thinking&&!snap.stopNamed&&Date.now()-changed>1500)return last;
    if(last&&!snap.thinking&&!stopping&&(explicitDone||!args.session?.strict_completion)&&Date.now()-changed>waitMs)return last;
    if(!last&&!snap.thinking&&!stopping&&Date.now()-started>noResponseMs)throw Error("No new assistant response detected. Recapture the response container in In-chat view.");
    await pause(250);
@@ -523,4 +554,38 @@ async function recoverSite(job,args,config){
    else{await chrome.tabs.reload(job.tab);await waitForTab(job.tab)}
  }
  if(new URL((await chrome.tabs.get(job.tab)).url).origin!==job.origin)throw Error("Recovery navigation left the approved website");
+}
+
+
+function matchRule(rule,snap,state){
+ const tri=(op,values)=>op==="or"?(values.includes(true)?true:values.includes(null)?null:false):(values.includes(false)?false:values.includes(null)?null:true);
+ const negate=(value,not)=>value===null?null:not?!value:value;
+ const condition=c=>{
+   let v=null;
+   if(c.kind==="exists"||c.kind==="missing"){const found=snap?.selectorStates?.[c.selector];if(typeof found==="boolean")v=c.kind==="exists"?found:!found}
+   else if(c.kind==="no_response")v=state.elapsed>=(c.seconds||6)*1000&&!state.answer;
+   else if(c.kind==="send_failed"||c.kind==="response_failed")v=state.failure===c.kind;
+   else if(c.kind==="generating")v=snap?!!(snap.stop||snap.thinking):null;
+   else if(c.kind==="response_received")v=!!state.answer;
+   return negate(v,c.negate);
+ };
+ return tri(rule.operator,(rule.groups||[]).map(g=>negate(tri(g.operator,g.conditions.map(condition)),g.negate)))===true;
+}
+async function checkFallback(job,args,reply,stage,snap,state){
+ if(job.ruleFired||!args.allow_recovery||!args.fallback?.enabled)return;
+ const rule=args.fallback.rules.find(r=>r.enabled&&r.stage===stage&&matchRule(r,snap,state));
+ if(!rule)return;
+ checkJob(job);job.ruleFired=true;job.recovering=true;
+ reply("rpc_progress",{phase:"recovering",reasoning:"",stop:false});
+ let result="";
+ try{
+   const steps=rule.actions.filter(x=>["reload","home","clear_site_data"].includes(x));
+   if(rule.actions.includes("stop")&&job.submissionAttempted){
+     const result=await chrome.tabs.sendMessage(job.tab,{type:"agent_stop_generation",args},{frameId:0}).catch(()=>null);
+     if(!result?.result?.stopped&&!steps.length)throw Error("No verified Stop control available");
+   }
+   if(steps.length)await recoverSite(job,args,{steps});
+   result=" | Recovery completed. Request was not resent.";
+ }catch(e){result=" | Recovery failed: "+e.message}
+ throw Error("Fallback ["+rule.name+"]: "+(rule.error||"Fallback rule matched")+result);
 }

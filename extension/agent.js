@@ -6,7 +6,7 @@
  const safe = e => e && !e.closest('input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete*=cc-]');
  const visible=e=>safe(e)&&e.isConnected&&e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden],[aria-hidden=true]');
  let uiLang="en";const tr=x=>globalThis.WB_I18N?.translate(x,uiLang)||x;
- const roleLabels={input:"Message input",send:"Send button",response:"Assistant response",reasoning:"Visible reasoning",stop:"Stop generation",completion:"Completion indicator",new_chat:"New chat",private_chat:"Private chat",private_indicator:"Private mode indicator"};
+ const roleLabels={input:"Message input",send:"Send button",response:"Assistant response",reasoning:"Visible reasoning",stop:"Stop generation",completion:"Completion indicator",new_chat:"New chat",private_chat:"Private chat",private_indicator:"Private mode indicator",condition:"Capture element"};
  const roleLabel=role=>uiLang==="fa"?tr(roleLabels[role]||role):role.replace("_"," ");
  const docId=crypto.randomUUID(),ids=new WeakMap();let seq=0,context='any';
  const control='button,a,input,textarea,select,[role=button],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=option],[role=radio],[role=slider],[role=combobox],[contenteditable=true]';
@@ -180,6 +180,8 @@
      if(g.phase&&g.phase!=='any'&&g.phase!==context)continue;
      try{matches.push(...resolve(loc,true,i).matches)}catch{}
    }
+   const semantic=[...document.querySelectorAll('[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"],[data-testid="assistant-message"]')].filter(e=>roleMatch(e,"response"));
+   if(args.session?.semantic_fallback!==false)matches.push(...semantic.filter(e=>!matches.some(x=>x===e||e.contains(x)||x.contains(e))));
    matches=[...new Set(matches)].filter(e=>!matches.some(x=>x!==e&&x.contains(e))).sort((a,b)=>a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1);
    let explicit=[];
    const reasoning=args.elements.reasoning;
@@ -188,6 +190,16 @@
      if(g.phase&&g.phase!=="any"&&g.phase!==context)continue;
      try{explicit.push(...resolve(reasoning,true,i).matches)}catch{}
    }
+   // A generic paragraph locator captured during thinking can also match every final
+   // answer. Only exclude nested text when its reasoning identity is independently clear.
+   const reasoningIdentity='[data-role="reasoning"],[data-role="thinking"],[data-message-author-role="reasoning"],[data-testid*="reasoning" i],[data-testid*="thinking" i],[class*="reasoning" i],[class*="thinking" i]';
+   explicit=[...new Set(explicit)].filter(e=>{
+     if(e.closest('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]'))return false;
+     const overlap=matches.some(m=>m===e||m.contains(e)||e.contains(m));
+     if(overlap&&!e.closest(reasoningIdentity))return false;
+     if(matches.some(m=>e===m||e.contains(m)))return false;
+     return true;
+   });
    const reasoningNodes=[...new Set([...explicit,...matches.flatMap(e=>[...e.querySelectorAll(reasoningUI)].filter(x=>!x.matches('[role="status"],[role="progressbar"],[data-testid$="-indicator"],[data-testid$="-status"]')))])]
      .filter(e=>visible(e)&&!e.closest('[data-role="user"],[data-message-author-role="user"],[data-webbridge-ui]'));
    const reasoningRows=reasoningNodes.filter(e=>!reasoningNodes.some(x=>x!==e&&x.contains(e))).map(e=>{
@@ -197,10 +209,14 @@
    }).filter(x=>x.text);
    const observed=matches.slice(-100).map(e=>{if(!ids.has(e))ids.set(e,++seq);const info=responseInfo(e,explicit);return {id:ids.get(e),text:info.text.slice(0,500000),pending:info.pending}});
    const responses=observed.filter(x=>x.text).map(({id,text})=>({id,text}));
+   const selectorStates=Object.create(null);
+   for(const rule of args.fallback?.rules||[])if(rule.enabled)for(const group of rule.groups||[])for(const c of group.conditions||[])if(["exists","missing"].includes(c.kind)&&c.selector&&!Object.hasOwn(selectorStates,c.selector)){
+     try{selectorStates[c.selector]=[...document.querySelectorAll(c.selector)].some(e=>visible(e)&&!e.closest("[data-webbridge-ui]"))}catch{selectorStates[c.selector]=null}
+   }
    let complete=null;try{const e=find(args.elements.completion);if(!ids.has(e))ids.set(e,++seq);complete=String(ids.get(e))}catch{}
    const stop=stopControl(args);
    if(stop&&!ids.has(stop))ids.set(stop,++seq);
-   return {doc:docId,phase:context,responses,reasoning:reasoningRows.slice(-100),thinking:observed.at(-1)?.pending===true,stop:stop?String(ids.get(stop)):null,complete,url:location.href};
+   return {doc:docId,phase:context,responses,selectorStates,reasoning:reasoningRows.slice(-100),thinking:observed.at(-1)?.pending===true,stop:stop?String(ids.get(stop)):null,stopNamed:!!stop&&/(?:\bstop\b|توقف|قطع پاسخ)/iu.test([stop.getAttribute("data-testid"),stop.getAttribute("aria-label"),stop.getAttribute("title"),stop.innerText].filter(Boolean).join(" ")),complete,url:location.href};
  } 
  function stopControl(args){
    let send=null;try{send=find(args.elements.send)}catch{}
