@@ -8,7 +8,7 @@ function report(status, extra = {}) {
 }
 function stop() {
   generation++;
-  clearInterval(timer); clearTimeout(reconnectTimer);
+  clearInterval(timer); clearTimeout(reconnectTimer); reconnectTimer = undefined;
   if (socket) { const old = socket; socket = undefined; old.close(); }
 }
 function endpoint(address) {
@@ -66,7 +66,7 @@ async function connect() {
     }
     report("offline", {clientName:"", tabCount:0});
     const delay = Math.min(60000, 1000 * 2 ** Math.min(attempt++, 6)) * (0.8 + Math.random() * 0.4);
-    reconnectTimer = setTimeout(connect, delay);
+    reconnectTimer = setTimeout(() => { reconnectTimer = undefined; connect(); }, delay);
   };
   ws.onerror = () => { if (socket === ws) report("connecting", {error:"Connection interrupted"}); };
 }
@@ -90,5 +90,5 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === "reconnect" && !socket && !reconnectTimer) connect();
 });
-chrome.alarms.create("reconnect", {periodInMinutes: 0.5});
+chrome.alarms.create("reconnect", {periodInMinutes: 1});
 connect();
