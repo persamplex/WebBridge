@@ -183,3 +183,9 @@ The agent no longer dispatches clipboard or paste events to insert API prompts. 
 ### Verified incremental text insertion (v0.6.8)
 
 For rich editors, native insertText now uses bounded batches and verifies the committed logical-text prefix after every insertion. If an editor commits only part of a batch, the agent resumes at the confirmed offset and reduces the batch size. A stalled insertion may be attempted in a smaller batch or with a native paragraph break. No clipboard or paste events are used. The complete message must match before submission; a genuine mismatch or persistent editor limit still prevents sending. Tests simulate per-insertion truncation, not a site's global message length limit.
+
+### One-shot editor insertion and update check (v0.6.9)
+
+The entire API prompt is inserted once. For an exposed Tiptap/ProseMirror editor instance, the browser worker applies one native document transaction to the exact mapped composer during the authorized chat job. Otherwise it uses one native insertText operation, or the native value setter for a text field. There is no chunked insertion or paste fallback. The full logical-text SHA-256 digest (normalized line endings and nonbreaking-space representation) is compared before sending; exact equality is used where WebCrypto is unavailable. A failed insertion remains a pre-send error.
+
+The popup's Check for update button compares the installed version with the server-distributed ZIP version. Packaged extensions can use Chrome's native update mechanism. Unpacked installations must replace files in the original extension folder, then use the popup Reload button; removing the installed extension is unnecessary. The updater does not execute remotely hosted code or overwrite local files.

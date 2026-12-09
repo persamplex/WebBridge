@@ -3,9 +3,11 @@ const {t,error,init,toggle,staticMarkup}=WB_I18N;await init();staticMarkup(docum
 const el=id=>document.getElementById(id);
 el("language").textContent=WB_I18N.lang==="fa"?"EN":"فا";
 el("language").onclick=async()=>{await toggle();location.reload()};
+let latestVersion=null;
 let dirty=false,first=true,activeTab=null,siteOrigin=null,activeURL=null,connected=false,launching=false;
 function render(s){
  connected=s.status==="connected";
+ latestVersion=s.latestVersion||null;
  el("status").className="badge "+s.status;
  el("status").querySelector("span").textContent=t(s.status[0].toUpperCase()+s.status.slice(1));
  el("client").textContent=s.clientName||t("Browser agent");
@@ -55,6 +57,30 @@ el("choose").onclick=()=>{el("choosebox").hidden=!el("choosebox").hidden;if(!el(
 el("openSite").onclick=()=>{try{const u=new URL(el("website").value.trim());if(!["https:","http:"].includes(u.protocol)||u.username||u.password)throw Error("Enter a valid HTTP(S) website URL.");void startStudio(u.href,null)}catch(e){el("error").textContent=error(e.message)}};
 
 
+function compareVersions(a,b){
+ const x=a.split(".").map(Number),y=b.split(".").map(Number);
+ for(let i=0;i<Math.max(x.length,y.length);i++){const d=(x[i]||0)-(y[i]||0);if(d)return Math.sign(d)}
+ return 0;
+}
+function updateStatus(message){el("updateStatus").hidden=false;el("updateStatus").textContent=t(message)}
+el("reloadExtension").onclick=()=>send({type:"reload_extension"});
+el("checkUpdate").onclick=async()=>{
+ el("updateDownload").hidden=true;el("checkUpdate").disabled=true;
+ try{
+   const r=await send({type:"settings"});
+   const installed=chrome.runtime.getManifest().version;
+   if(latestVersion&&/^\d+(?:\.\d+){1,3}$/.test(latestVersion)&&compareVersions(latestVersion,installed)<=0){updateStatus("You are up to date.");return}
+   let result;
+   // Native Chrome updates are available only for supported packaged installs.
+   try{result=await chrome.runtime.requestUpdateCheck()}catch{}
+   if(result?.status==="update_available"){updateStatus("Update ready. Reload when idle.");return}
+   const address=r?.address||globalThis.WEBBRIDGE_DEFAULT_SERVER;
+   const url=new URL(address);if(url.username||url.password||!["https:","http:"].includes(url.protocol))throw Error("Invalid server address");
+   url.pathname=url.pathname.replace(/\/$/,"")+"/downloads/webbridge-extension.zip";url.search="";url.hash="";
+   el("updateDownload").href=url.href;el("updateDownload").hidden=false;
+   updateStatus(latestVersion?"New version available: "+latestVersion+". "+t("Replace files in the same folder, then Reload. Do not remove the extension."):"Version check unavailable. "+t("Replace files in the same folder, then Reload. Do not remove the extension."));
+ }catch(e){updateStatus(e.message)}finally{el("checkUpdate").disabled=false}
+};
 site();
 
 })();

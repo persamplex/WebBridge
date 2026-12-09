@@ -518,67 +518,43 @@
    }
    throw Error("Could not clear previous composer text; message not sent");
  }
- // Insert into the mapped editor only. Keep the caret inside its last block
- // rather than selecting the entire editor again after every operation.
- function composerEnd(input){
-   input.focus();
-   const selection=window.getSelection(),range=document.createRange();
-   let tail=input;
-   while(tail.lastChild&&tail.lastChild.nodeType===1&&!tail.lastChild.matches("br,[contenteditable=false]"))tail=tail.lastChild;
-   range.selectNodeContents(tail);
-   if(tail.lastChild?.nodeName==="BR")range.setEndBefore(tail.lastChild);
-   range.collapse(false);selection.removeAllRanges();selection.addRange(range);
- }
- function verifiedPrefix(input,target){
-   const expected=normalizedComposer(target);
-   const values=composerValues(input).map(normalizedComposer);
-   const prefixes=values.filter(v=>expected.startsWith(v));
-   if(!prefixes.length)throw Error(composerMismatch(input,target));
-   return Math.max(...prefixes.map(v=>v.length));
- }
+ // One complete insertion, no segmentation and no clipboard event.
  async function writeComposer(input,prompt,args){
-   if(!input.isContentEditable){setNativeValue(input,prompt);return}
    const target=String(prompt).replace(/\r\n?/g,"\n");
-   const started=Date.now();
-   let offset=0,limit=4096,stalled=0;
-   // Some controlled editors commit only a prefix of a large insertText.
-   // Resume from the verified prefix, never assume that the full chunk landed.
-   for(let operations=0;offset<target.length&&operations<2048&&Date.now()-started<65000;operations++){
-     if(args){context=phaseFor(args);input=find(args.elements.input)}
-     if(!input.isConnected||!input.isContentEditable||!safe(input))throw Error("Composer replaced or unavailable; message not sent");
-     if(verifiedPrefix(input,target)!==offset)throw Error(composerMismatch(input,target));
-     let end=Math.min(target.length,offset+limit);
-     if(end<target.length&&/[\uD800-\uDBFF]/.test(target[end-1]))end--;
-     const part=target.slice(offset,end);
-     composerEnd(input);
-     let accepted=false;
-     try{accepted=document.execCommand(stalled&&part.startsWith("\n")?"insertParagraph":"insertText",false,stalled&&part.startsWith("\n")?null:part)}catch{}
-     await sleep(30);
-     if(args){context=phaseFor(args);input=find(args.elements.input)}
-     let next=verifiedPrefix(input,target);
-     if(next===offset&&!accepted&&!stalled){
-       // A transaction-based editor may handle beforeinput itself. This is
-       // text insertion, not paste, and it cannot run after partial success.
-       composerEnd(input);
-       try{input.dispatchEvent(new InputEvent("beforeinput",{bubbles:true,cancelable:true,composed:true,inputType:"insertText",data:part}))}catch{}
-       await sleep(40);
-       if(args){context=phaseFor(args);input=find(args.elements.input)}
-       next=verifiedPrefix(input,target);
-     }
-     if(next<offset||next>end)throw Error(composerMismatch(input,target));
-     if(next>offset){
-       // Reduce future batch size after a partial commit; avoid a large
-       // synchronous editing transaction and duplicate insertion.
-       if(next<end)limit=Math.max(128,Math.min(limit,next-offset));
-       if(stalled&&limit<128)limit=128;
-       offset=next;stalled=0;continue;
-     }
-     if(++stalled>3)break;
-     limit=Math.max(1,Math.floor(limit/4));
-     if(part.startsWith("\n"))limit=1;
+   if(!input.isContentEditable){setNativeValue(input,target);return}
+   // If the site exposes its Tiptap/ProseMirror editor instance, prefer a
+   // single native editor transaction over browser DOM editing. The worker
+   // obtains the prompt from the current authorized job, never from the page.
+   if(args&&richEditor(input)){
+     const token=crypto.randomUUID();
+     input.setAttribute("data-wb-editor-transaction",token);
+     try{
+       const r=await chrome.runtime.sendMessage({type:"composer_transaction",token});
+       if(r?.attempted){if(r.error)throw Error(r.error);return}
+       if(r?.error)throw Error(r.error);
+     }finally{input.removeAttribute("data-wb-editor-transaction")}
    }
-   if(args){context=phaseFor(args);input=find(args.elements.input)}
-   if(!composerMatches(input,target))throw Error(composerMismatch(input,target));
+   selectComposer(input);
+   let inserted=false;
+   try{inserted=document.execCommand("insertText",false,target)}catch{}
+   if(inserted)return;
+   // No retry after any partial insertion. No HTML, paste or chunk fallback.
+   if(!emptyComposer(input))return;
+   throw Error("Editor rejected complete text insertion; message not sent");
+ }
+ async function composerDigest(text){
+   if(!crypto.subtle)return null;
+   const bytes=new TextEncoder().encode(normalizedComposer(text));
+   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
+ }
+ async function composerHashMatches(input,prompt){
+   const expected=await composerDigest(prompt);
+   // WebCrypto may be unavailable on non-secure HTTP pages. Exact comparison
+   // remains equally strict; never silently accept an unverified message.
+   if(expected===null)return composerMatches(input,prompt);
+   const values=composerValues(input);
+   for(const v of values)if(await composerDigest(v)===expected)return true;
+   return false;
  }
  async function prepare(args){
    context=phaseFor(args);
@@ -590,12 +566,10 @@
    await writeComposer(cleared,args.prompt,args);
    // Wait briefly for the editor framework to commit the transaction.
    // Do not click Send if the actual message differs, even after normalizing line breaks.
-   let current=cleared;
-   for(let i=0;i<8;i++){
-     try{current=find(args.elements.input);if(composerMatches(current,args.prompt))break}catch{}
-     await sleep(50);
-   }
-   if(!composerMatches(current,args.prompt))throw Error(composerMismatch(current,args.prompt));
+   await sleep(100);
+   context=phaseFor(args);
+   const current=find(args.elements.input);
+   if(!await composerHashMatches(current,args.prompt))throw Error(composerMismatch(current,args.prompt));
    return {...baseline,prepare_ms:Math.round(performance.now()-started),snapshot_ms:snapshotMs,paste_ms:Math.round(performance.now()-pasteStart)};
  }
  function knownStopIcon(e,loc){
@@ -614,7 +588,8 @@
        let current;try{current=sendTarget(args)}catch(err){lastError=err.message;await sleep(100);continue}
        if(current!==e||!e.isConnected){await sleep(100);continue}
        const input=find(args.elements.input);
-       if(!composerMatches(input,args.prompt))throw Error(composerMismatch(input,args.prompt));
+       if(!await composerHashMatches(input,args.prompt))throw Error(composerMismatch(input,args.prompt));
+       if(!input.isConnected||!e.isConnected||sendTarget(args)!==e||find(args.elements.input)!==input)throw Error("Composer or Send control changed during verification; message not sent");
        if(stopControl(args))throw Error("Website is still generating; message not sent");
        e.click();
        return {submitted:true};
@@ -645,7 +620,7 @@
      const cleared=await clearComposer(args,input);
      await writeComposer(cleared,args.prompt,args);
      const current=find(elements.input);
-     if(!composerMatches(current,args.prompt))throw Error(composerMismatch(current,args.prompt));
+     if(!await composerHashMatches(current,args.prompt))throw Error(composerMismatch(current,args.prompt));
      for(let i=0;i<30&&send.disabled;i++)await sleep(100);
      if(aborted)throw Error('Cancelled before submission');
      if(send.disabled||send.getAttribute('aria-disabled')==='true')throw Error('Send button disabled');

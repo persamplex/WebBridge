@@ -49,6 +49,15 @@ def create_app(settings: Settings | None = None):
         await engine.dispose()
 
     app = FastAPI(title="WebBridge", version="0.1.0", lifespan=lifespan)
+    # Derive the available extension version from the actual distributed ZIP.
+    from pathlib import Path as ReleasePath
+    import os as release_os, zipfile, json as release_json
+    try:
+        with zipfile.ZipFile(ReleasePath(release_os.environ.get("WEBBRIDGE_STATIC_ROOT","/app/static"))/"downloads/webbridge-extension.zip") as release:
+            extension_version=release_json.loads(release.read("manifest.json"))["version"]
+    except (OSError,ValueError,KeyError,zipfile.BadZipFile):
+        extension_version=None
+
 
     @app.exception_handler(StarletteHTTPException)
     async def api_error(request:Request,exc:StarletteHTTPException):
@@ -194,7 +203,7 @@ def create_app(settings: Settings | None = None):
                 await db.commit()
                 connection = Connection(ws, auth.browser_version, auth.extension_version)
                 registry.items[client_id] = connection
-                await ws.send_json({"type": "auth_ok", "client_id": client_id, "client_name": client.name, "heartbeat_interval": 15,"tab_ttl_seconds":client.tab_ttl_seconds})
+                await ws.send_json({"type": "auth_ok", "client_id": client_id, "client_name": client.name, "heartbeat_interval": 15,"tab_ttl_seconds":client.tab_ttl_seconds,"extension_version":extension_version})
             log.info("browser_connected client_id=%s", client_id)
             while True:
                 raw = await asyncio.wait_for(ws.receive_json(), 45)
@@ -218,7 +227,7 @@ def create_app(settings: Settings | None = None):
                 async with sessions() as db:
                     current=await db.get(BrowserClient,client_id)
                     ttl=current.tab_ttl_seconds if current else 0
-                await ws.send_json({"type": "heartbeat_ack","tab_ttl_seconds":ttl})
+                await ws.send_json({"type": "heartbeat_ack","tab_ttl_seconds":ttl,"extension_version":extension_version})
         except WebSocketDisconnect:
             pass
         except (ValidationError, ValueError, asyncio.TimeoutError):

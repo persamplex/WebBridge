@@ -92,7 +92,7 @@ async function connect() {
     if(message.type==="studio_result"){
       const p=studioPending.get(message.id);if(p){studioPending.delete(message.id);clearTimeout(p.timer);message.error?p.reject(Error(message.error)):p.resolve(message.result)}return;
     }
-    if(message.type==="client_settings"||message.type==="heartbeat_ack"){applyTTL(message.tab_ttl_seconds);void expireConversations().catch(()=>{});return;}
+    if(message.type==="client_settings"||message.type==="heartbeat_ack"){if(typeof message.extension_version==="string")state.latestVersion=message.extension_version;applyTTL(message.tab_ttl_seconds);void expireConversations().catch(()=>{});return;}
     if (message.type === "rpc") { void rpc(ws,message); return; }
     if (message.type === "rpc_cancel") { const job=jobs.get(message.id); if(job){
       job.cancelled=true;
@@ -105,7 +105,7 @@ async function connect() {
       applyTTL(message.tab_ttl_seconds);
       for(const tab of await chrome.tabs.query({active:true}))previouslyActive.set(tab.windowId,tab.id);
       attempt = 0;
-      report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null});
+      report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null,latestVersion:message.extension_version||null});
       const ping=()=>{if(socket!==ws||ws.readyState!==WebSocket.OPEN)return;if(pingFlight&&performance.now()-pingFlight.start<10000)return;if(pingFlight)report(state.status,{pingMs:null});const nonce=crypto.randomUUID();pingFlight={nonce,start:performance.now()};ws.send(JSON.stringify({type:"ping",nonce}))};
       clearInterval(pingTimer);pingTimer=setInterval(ping,5000);ping();
       const heartbeat = async () => {
@@ -139,6 +139,35 @@ async function connect() {
   };
   ws.onerror = () => { if (socket === ws) report("connecting", {error:"Connection interrupted"}); };
 }
+ // A fixed, local editor adapter. Only the exact mapped editable element
+ // marked by the agent for the current authorized chat may be changed.
+ async function composerTransaction(sender,message){
+   if(sender.frameId!==0||!sender.tab?.id||!/^[-a-f0-9]{36}$/.test(message.token||""))throw Error("Invalid editor transaction");
+   const job=[...jobs.values()].find(j=>j.tab===sender.tab.id&&j.chatArgs&&j.inserting&&!j.cancelled&&!j.submissionAttempted);
+   if(!job||socket!==job.ws||new URL(sender.url).origin!==job.origin)throw Error("No authorized editor transaction");
+   checkJob(job);
+   const tab=await chrome.tabs.get(job.tab);
+   if(new URL(tab.url).origin!==job.origin)throw Error("Website changed");
+   const [r]=await chrome.scripting.executeScript({target:{tabId:job.tab,frameIds:[0]},world:"MAIN",args:[message.token,job.chatArgs.prompt,job.origin],func:(token,prompt,origin)=>{
+     if(location.origin!==origin)return {error:"Website changed"};
+     const elements=document.querySelectorAll('[data-wb-editor-transaction="'+token+'"]');
+     if(elements.length!==1)return {error:"Editor transaction target changed"};
+     const root=elements[0];
+     if(!root.isContentEditable||!root.matches(".ProseMirror,.tiptap")||root.closest('[contenteditable=false],input[type=password]'))return {attempted:false};
+     // Tiptap exposes its editor on the root in some versions. Do not search
+     // arbitrary framework internals or invoke unrecognized page functions.
+     const editor=root.editor,view=editor?.view||root.pmViewDesc?.view;
+     if(!view||view.dom!==root||!view.state?.schema?.nodes?.paragraph||typeof view.dispatch!=="function")return {attempted:false};
+     try{
+       const schema=view.state.schema;
+       const nodes=String(prompt).replace(/\r\n?/g,"\n").split("\n").map(line=>schema.nodes.paragraph.create(null,line?schema.text(line):undefined));
+       const tr=view.state.tr.replaceWith(0,view.state.doc.content.size,nodes);
+       view.dispatch(tr);
+       return {attempted:true};
+     }catch{return {attempted:true,error:"Native editor transaction failed; message not sent"}}
+   }});
+   return r?.result||{attempted:false};
+ }
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return;
   if(message.type==="studio_frame"){
@@ -146,6 +175,9 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     studioFrame(sender,message).then(result=>reply({result}),e=>reply({error:e.message}));return true;
   }
   if (!sender.url?.startsWith(chrome.runtime.getURL(""))) {
+    if(message.type==="composer_transaction"){
+      composerTransaction(sender,message).then(reply,e=>reply({error:e.message}));return true;
+    }
     if(message.type==="studio"&&sender.tab?.id&&sender.frameId===0){
       studioFromTab(sender,message).then(result=>reply({result}),e=>reply({error:e.message}));return true;
     }
@@ -183,6 +215,10 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       const u=new URL(message.url);
       if(!["https:","http:"].includes(u.protocol)||u.username||u.password||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Website permission required");
       const tab=await chrome.tabs.create({url:u.href,active:true});await waitForTab(tab.id);await launchStudio(tab.id);
+    } else if(message.type==="reload_extension"){
+      if(jobs.size||studioPending.size)throw Error("Wait for running operations before reloading");
+      setTimeout(()=>chrome.runtime.reload(),100);
+      return {state};
     } else if (message.type === "settings") {
       const {address,key,draftAddress,draftKey} = await storage.get(["address","key","draftAddress","draftKey"]); return {state,address:draftAddress??address,key:draftKey??key};
     } else if (message.type === "draft") {
@@ -519,7 +555,7 @@ async function runChat(job,args,reply){
  }
  // Wait for dynamic composer; preparation can be retried only before submission.
  while(Date.now()<started+10000){
-   checkJob(job);try{baseline=await agentCall(job,"chat_prepare",args);break}catch(e){if(!/not found|Missing locator|Receiving end|message port|Input unavailable/i.test(e.message))throw e;await pause(250)}
+   checkJob(job);try{job.inserting=true;baseline=await agentCall(job,"chat_prepare",args);break}catch(e){if(!/not found|Missing locator|Receiving end|message port|Input unavailable/i.test(e.message))throw e;await pause(250)}finally{job.inserting=false}
  }
  if(!baseline)throw Error("Input not found on current page. Capture a Home or In-chat hint.");
  reply("rpc_progress",{phase:"input_ready",reasoning:"",stop:false,elapsed_ms:Date.now()-started,prepare_ms:baseline.prepare_ms,paste_ms:baseline.paste_ms,snapshot_ms:baseline.snapshot_ms,chars:args.prompt.length});

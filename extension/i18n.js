@@ -126,7 +126,7 @@ globalThis.WB_I18N=(()=> {
   "Open tab": "باز کردن تب",
   "Open website": "باز کردن سایت",
   "Reload tab": "بارگذاری مجدد تب",
-  "Reload": "تازه‌سازی",
+  "Reload": "بارگذاری مجدد",
   "Close model website tab?": "تب سایت این مدل بسته شود؟",
   "Close tab": "بستن تب",
   "Move to another browser": "انتقال به مرورگر دیگر",
@@ -684,7 +684,13 @@ globalThis.WB_I18N=(()=> {
   "Custom control not recorded. Enable Capture custom control.": "کنترل ثبت نشد؛ حالت ثبت کنترل سفارشی را فعال کنید.",
   "Waiting in model queue…": "در صف اجرای مدل…",
   "Finding message input…": "در حال یافتن کادر پیام…",
-  "Message inserted": "پیام وارد شد"
+  "Message inserted": "پیام وارد شد",
+  "Check for update": "بررسی به‌روزرسانی",
+  "You are up to date.": "آخرین نسخه نصب است.",
+  "Update ready. Reload when idle.": "به‌روزرسانی آماده است؛ پس از پایان کار بارگذاری مجدد کنید.",
+  "Replace files in the same folder, then Reload. Do not remove the extension.": "فایل‌ها را در همان پوشه جایگزین کنید، سپس بارگذاری مجدد بزنید. افزونه را حذف نکنید.",
+  "Download update ZIP ↗": "دریافت فایل به‌روزرسانی",
+  "New version available": "نسخه جدید موجود است"
 };
  let lang="en";
  const translate=(value,locale)=>locale==="fa"?(dictionary[value]??value):value;
