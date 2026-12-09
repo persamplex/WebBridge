@@ -130,7 +130,7 @@
    const input=el("input");input.type=type;input.value=String(value??"");input.placeholder=t(placeholder);input.disabled=busy;if(type==="number"){input.min=1;input.max=90}input.oninput=()=>change(type==="number"?Number(input.value):input.value);return input;
  }
  function toggleRow(label,value,change){const row=el("label","rule-toggle"),input=el("input");input.type="checkbox";input.checked=!!value;input.disabled=busy;input.onchange=()=>change(input.checked);row.append(input,el("span","",t(label)));return row}
- const conditionKinds=[["exists","Element visible"],["missing","Element absent or hidden"],["no_response","No response after seconds"],["send_failed","Send failed"],["response_failed","Response failed"],["generating","Website generating"],["response_received","Response received"]];
+ const conditionKinds=[["exists","Element visible"],["missing","Element absent or hidden"],["no_response","No response after seconds"],["send_failed","Send failed"],["workflow_failed","Workflow failed"],["response_failed","Response failed"],["generating","Website generating"],["response_received","Response received"]];
  const actionKinds=[["reload","Reload current page"],["home","Return to Home URL"],["clear_site_data","Clear cookies and site data"],["stop","Stop generation"],["error","Return custom error"]];
  const newCondition=()=>({kind:"no_response",selector:"",seconds:6,negate:false});
  function renderRecoverySettings(view){
@@ -278,7 +278,7 @@
       model=await send("workflow",{name:model.name,version:model.version,action:name,steps:recorded});note(t("Preset saved. Test it before validation."));
     })));
     if(steps)box.append(btn(t("Test preset"),()=>run(t("Replaying action…"),async()=>{
-      await tools.workflow({steps,value:""});note(t("Preset replay and verification succeeded"));
+      await tools.workflow({steps,value:"",reasoning_preset:true});note(t("Preset replay and verification succeeded"));
     })));
     presets.append(box);
   }
@@ -290,7 +290,7 @@
     const steps=await tools.record(actionName.startsWith("reasoning_"));model=await send("workflow",{name:model.name,version:model.version,action:actionName,steps});note(t("Recorded ")+steps.length+t(" steps"));
   })));workflow.append(actionRow);
   const val=el("input");val.placeholder=t("Optional replay input");val.value=actionValue;val.addEventListener("input",()=>actionValue=val.value);val.disabled=busy;workflow.append(val);
-  for(const [name,steps] of Object.entries(model.workflows||{})){const r=el("div","actionrow");r.append(el("span","",name+" · "+steps.length+t(" steps")),btn(t("Run"),()=>run(t("Replaying action…"),async()=>{await tools.workflow({steps,value:actionValue});note(t("Action completed"))})));workflow.append(r)}view.append(workflow);
+  for(const [name,steps] of Object.entries(model.workflows||{})){const r=el("div","actionrow");r.append(el("span","",name+" · "+steps.length+t(" steps")),btn(t("Run"),()=>run(t("Replaying action…"),async()=>{await tools.workflow({steps,value:actionValue,reasoning_preset:name.startsWith("reasoning_")});note(t("Action completed"))})));workflow.append(r)}view.append(workflow);
   const validation=el("div","section");validation.append(el("h3","",t("Validate & activate")),el("p","",t("Runs two real website messages and checks streamed output. Use a disposable conversation.")));
   const validate=btn(t("Run validation"),()=>{if(!confirm(t("Send two validation messages to this website?")))return;void run("Validating PING / PONG…",async()=>{validationRequest=true;try{model=await send("validate",{name:model.name,version:model.version})}finally{validationRequest=false}note(model.status==="ready"?t("Model ready for API calls"):t("Validation failed. Review results."),model.status!=="ready")})},"btn primary wide");validate.disabled=busy||required!==3;validation.append(validate);
   for(const v of model.validation||[]){validation.append(el("div","valid "+(v.passed?"ok":"fail"),(v.passed?"✓ ":"× ")+v.expected+" · "+(v.error?error(v.error):(v.actual||t("No response")))+(Number.isFinite(v.duration_ms)?" · "+(v.duration_ms/1000).toLocaleString(WB_I18N.lang==="fa"?"fa-IR":"en-US",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+(WB_I18N.lang==="fa"?t("seconds short"):"s"):"")))}view.append(validation);

@@ -145,7 +145,7 @@ class RecoveryConfig(BaseModel):
 
 class RuleCondition(BaseModel):
     model_config=ConfigDict(extra="forbid")
-    kind: str = Field(pattern=r"^(exists|missing|no_response|send_failed|response_failed|generating|response_received)$")
+    kind: str = Field(pattern=r"^(exists|missing|no_response|send_failed|response_failed|workflow_failed|generating|response_received)$")
     selector: str = Field(default="",max_length=1000)
     seconds: int = Field(default=6,ge=1,le=90)
     negate: bool = False
@@ -279,8 +279,12 @@ class Bridge:
         elif msg.get("type") == "rpc_progress":
             reasoning=msg.get("reasoning","")
             phase=msg.get("phase")
-            if isinstance(reasoning,str) and len(reasoning)<=100000 and phase in {"thinking","responding","generating","waiting","recovering"}:
-                job[2].put_nowait(("progress",{"reasoning":reasoning,"phase":phase,"stop":msg.get("stop") is True}))
+            if isinstance(reasoning,str) and len(reasoning)<=100000 and phase in {"thinking","responding","generating","waiting","recovering","sending","workflow"}:
+                progress={"reasoning":reasoning,"phase":phase,"stop":msg.get("stop") is True}
+                if phase=="workflow":
+                    if not (isinstance(msg.get("step"),int) and isinstance(msg.get("total"),int) and 1<=msg["step"]<=msg["total"]<=50 and msg.get("status") in {"running","skipped","retrying","done","failed"}):return
+                    progress.update(action=str(msg.get("action","workflow"))[:60],step=msg["step"],total=msg["total"],operation=str(msg.get("operation",""))[:20],status=msg["status"])
+                job[2].put_nowait(("progress",progress))
         elif msg.get("type") == "rpc_result":
             job[2].put_nowait(("result",msg))
         elif msg.get("type") == "rpc_error":
@@ -305,7 +309,7 @@ class Bridge:
         started=time.monotonic()
         queue = asyncio.Queue(maxsize=256)
         self.pending[rid]=(client_id,connection,queue)
-        await self.event(command+".start",model["name"],rid)
+        await self.event(command+".start",model["name"],rid,("action="+str(args.get("action"))[:60]) if args and args.get("action") else None)
         stop_generation=False
         try:
             await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"recovery_data_allowed":model.get("recovery_data_allowed",True),"recovery":model.get("recovery") or {},"fallback":model.get("fallback") or {},"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
@@ -322,6 +326,8 @@ class Bridge:
                         continue
                     if kind=="progress":
                         if data.get("phase")=="recovering":await self.event("recovery.start",model["name"],rid)
+                        if data.get("phase")=="workflow":
+                            await self.event("workflow.step."+data["status"],model["name"],rid,f'{data["action"]} · {data["step"]}/{data["total"]} · {data["operation"]}')
                         if on_progress:await on_progress(data)
                         continue
                     await self.event(command+".done",model["name"],rid,f"{round((time.monotonic()-started)*1000)} ms")
@@ -731,13 +737,15 @@ class Bridge:
                             raise HTTPException(422,"Reasoning preset has no final verification: "+action)
                         prepared.append((steps,value,action))
                     # A new conversation owns a separate browser tab. Initialize only once.
+                    if on_progress:await on_progress({"phase":"preparing","reasoning":"","stop":False})
                     opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=55)
                     if not opened or not isinstance(opened.get("created"),bool):raise HTTPException(502,"Browser extension must be updated for conversation tabs")
                     message=prompt
                     if opened["created"] and len(payload.messages)>1 and payload.webbridge.history_mode!="append":
                         message="Conversation supplied by the API client:\n\n"+"\n\n".join(f"{msg['role'].upper()}: {msg['content']}" for msg in payload.messages)
                     for steps,value,action in prepared:
-                        await self.rpc(latest,"workflow",{"conversation":conversation,"steps":steps,"value":value,"reasoning_preset":action.startswith("reasoning_")},timeout=60)
+                        await self.rpc(latest,"workflow",{"conversation":conversation,"steps":steps,"value":value,"action":action,"reasoning_preset":action.startswith("reasoning_"),"allow_recovery":True},timeout=120,on_progress=on_progress)
+                    if on_progress:await on_progress({"phase":"preparing_message","reasoning":"","stop":False})
                     answer=await self.rpc(latest,"chat",{"conversation":conversation,"elements":latest["elements"],"prompt":message,"include_reasoning":include_reasoning,"allow_recovery":True},on_delta=on_delta,on_progress=on_progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") or (latest.get("fallback") or {}).get("enabled") else 100)
                     if not payload.webbridge.conversation_id:
                         signature=(namespace,mode,history_hash(payload.messages+[{"role":"assistant","content":answer}]))

@@ -246,7 +246,17 @@ async function rpc(ws,m){
       throw Error(e.message+" | Recovery completed. Request was not resent.");
     }
   }
-  if(m.command==="workflow"){const result=await runWorkflow(job,m.args);reply("rpc_result",{result});return}
+  if(m.command==="workflow"){
+    try{const result=await runWorkflow(job,m.args,reply);reply("rpc_result",{result});return}
+    catch(e){
+      if(m.args.allow_recovery&&m.args.fallback?.enabled&&!job.cancelled){
+        let snap;try{snap=await agentCall(job,"chat_snapshot",m.args)}catch{}
+        try{await checkFallback(job,m.args,reply,"failure",snap,{failure:"workflow_failed",elapsed:0,answer:""})}
+        catch(f){throw Error(e.message+" | "+f.message)}
+      }
+      throw e;
+    }
+  }
   if(m.command==="start_session"){
     const result=await startSession(job,m.args);reply("rpc_result",{result});return;
   }
@@ -315,6 +325,11 @@ async function studioFrame(sender,m){
  }
  if(["local_capture","local_test","local_record","local_workflow","local_phase","local_rule_snapshot"].includes(m.operation)){
    if([...jobs.values()].some(j=>j.tab===tabId))throw Error("Browser operation in progress");
+   if(m.operation==="local_workflow"&&data.reasoning_preset){
+     const key="studio-workflow-"+crypto.randomUUID(),job={tab:tabId,ws:socket,cancelled:false,origin:u.origin};
+     jobs.set(key,job);
+     try{return await runWorkflow(job,data)}finally{jobs.delete(key)}
+   }
    if(m.operation==="local_rule_snapshot"){
      const result=await chrome.tabs.sendMessage(tabId,{type:"agent_command",command:"chat_snapshot",args:data},{frameId:0});
      if(result?.error)throw Error(result.error);
@@ -439,12 +454,14 @@ async function runChat(job,args,reply){
    checkJob(job);try{baseline=await agentCall(job,"chat_prepare",args);break}catch(e){if(!/not found|Missing locator|Receiving end|message port|Input unavailable/i.test(e.message))throw e;await pause(250)}
  }
  if(!baseline)throw Error("Input not found on current page. Capture a Home or In-chat hint.");
+ reply("rpc_progress",{phase:"sending",reasoning:"",stop:false});
  job.submissionAttempted=true;
  try{await agentCall(job,"chat_submit",args,false)}catch(e){
    if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
    // The click may have navigated the document; never submit a second time.
  }
  job.submitted=true;job.submitAt=Date.now();
+ reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false});
  let last="",changed=Date.now(),sawStop=false,lastError="",reasoning="",progressKey="";
  const oldReasoning=new Map();for(const r of baseline.reasoning||[])oldReasoning.set(r.text,(oldReasoning.get(r.text)||0)+1);
  const oldCounts=new Map();for(const r of baseline.responses)oldCounts.set(r.text,(oldCounts.get(r.text)||0)+1);
@@ -535,23 +552,66 @@ async function startSession(job,args){
 }
 
 
-async function runWorkflow(job,args){
+async function runWorkflow(job,args,reply=()=>{}){
  if(!Array.isArray(args.steps)||args.steps.length>50)throw Error("Invalid workflow");
- for(const step of args.steps){
-   checkJob(job);
+ const report=(i,status)=>reply("rpc_progress",{phase:"workflow",reasoning:"",stop:false,action:args.action||"workflow",step:i+1,total:args.steps.length,operation:args.steps[i].operation,status});
+ const probe=step=>agentCall(job,"workflow_probe",{...args,step});
+ const perform=async step=>{
    const before=await agentCall(job,"chat_snapshot",args);
    try{await agentCall(job,"workflow",{...args,steps:[step]},false)}catch(e){
      if(step.operation!=="click"||!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
      let changed=false;
-     for(let i=0;i<20;i++){await pause(250);try{const after=await agentCall(job,"chat_snapshot",args);if(after.doc!==before.doc||after.url!==before.url){changed=true;break}}catch{}}
+     for(let i=0;i<20;i++){checkJob(job);await pause(250);try{const after=await agentCall(job,"chat_snapshot",args);if(after.doc!==before.doc||after.url!==before.url){changed=true;break}}catch{}}
      if(!changed)throw Error("Action interrupted; click outcome uncertain. No retry performed.");
    }
    await pause(250);
    const tab=await chrome.tabs.get(job.tab);if(tab.status==="loading")await waitForTab(job.tab);
+ };
+ for(let i=0;i<args.steps.length;i++){
+   checkJob(job);const step=args.steps[i],next=args.steps[i+1],previous=args.steps[i-1];
+   report(i,"running");
+   try{
+     if(args.reasoning_preset&&step.operation==="click"&&next&&["range","choose"].includes(next.operation)){
+       // The next control is the actual evidence that a menu is open.
+       const p=await probe(next);
+       if(p.available){report(i,"skipped");continue}
+       const trigger=await probe(step);
+       if(trigger.expanded==="true"){
+         // An opening animation or slow render is not a reason to toggle the menu shut.
+         let ready=false;
+         for(let n=0;n<15;n++){checkJob(job);await pause(150);if((await probe(next)).available){ready=true;break}}
+         if(ready){report(i,"skipped");continue}
+         throw Error("Menu reports open but its recorded control is unavailable");
+       }
+     }
+     if(args.reasoning_preset&&["range","choose","verify"].includes(step.operation)){
+       let p=await probe(step);
+       if(p.available&&p.matches){report(i,"skipped");continue}
+       try{await perform(step)}catch(e){
+         // Retry only an idempotent value assignment or a read-only check.
+         // A menu may be reopened once only when its explicit state says closed.
+         if(/cancelled|outside the approved origin|protected:.*Ambiguous|interrupted/i.test(e.message))throw e;
+         p=await probe(step);
+         if(p.available&&p.matches){report(i,"done");continue}
+         if(!p.available&&previous?.operation==="click"&&["range","choose"].includes(step.operation)){
+           const trigger=await probe(previous);
+           if(trigger.available&&trigger.expanded==="false"){
+             report(i,"retrying");await perform(previous);
+             p=await probe(step);
+           }
+         }
+         if(!p.available)throw e;
+         report(i,"retrying");await perform(step);
+       }
+     }else await perform(step);
+     report(i,"done");
+   }catch(e){
+     report(i,"failed");
+     throw Error((args.action||"workflow")+" · step "+(i+1)+"/"+args.steps.length+" ("+step.operation+"): "+e.message);
+   }
  }
  return {status:"completed",steps:args.steps.length};
 }
-
 
 async function recoverSite(job,args,config){
  checkJob(job);
@@ -595,7 +655,7 @@ function matchRule(rule,snap,state){
    let v=null;
    if(c.kind==="exists"||c.kind==="missing"){const found=snap?.selectorStates?.[c.selector];if(typeof found==="boolean")v=c.kind==="exists"?found:!found}
    else if(c.kind==="no_response")v=state.elapsed>=(c.seconds||6)*1000&&!state.answer;
-   else if(c.kind==="send_failed"||c.kind==="response_failed")v=state.failure===c.kind;
+   else if(c.kind==="send_failed"||c.kind==="response_failed"||c.kind==="workflow_failed")v=state.failure===c.kind;
    else if(c.kind==="generating")v=snap?!!(snap.stop||snap.thinking):null;
    else if(c.kind==="response_received")v=!!state.answer;
    return negate(v,c.negate);

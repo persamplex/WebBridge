@@ -646,7 +646,19 @@ const dictionary:Record<string,string>={
   "Edit": "ویرایش",
   "Start new conversation": "شروع گفتگوی جدید",
   "Each conversation uses its own browser tab. Later messages reuse that tab. Private mode is initialized once. Starting a new conversation does not delete the previous one.": "هر گفتگو تب مستقل دارد. پیام‌های بعدی در همان تب ارسال می‌شوند. حالت خصوصی فقط یک بار فعال می‌شود. شروع گفتگوی جدید، گفتگوی قبلی را حذف نمی‌کند.",
-  "Too many conversation tabs. Close an unused conversation tab first.": "تعداد تب‌های گفتگو زیاد است. ابتدا یک تب غیرضروری را ببندید."
+  "Too many conversation tabs. Close an unused conversation tab first.": "تعداد تب‌های گفتگو زیاد است. ابتدا یک تب غیرضروری را ببندید.",
+  "Workflow failed": "اجرای اکشن ناموفق",
+  "Preparing conversation…": "در حال آماده‌سازی گفتگو…",
+  "Preparing message…": "در حال آماده‌سازی پیام…",
+  "Configuring website…": "در حال تنظیم سایت…",
+  "Sending message…": "در حال ارسال پیام…",
+  "Execution steps": "مراحل اجرا",
+  "running": "در حال اجرا",
+  "skipped": "از قبل تنظیم شده",
+  "retrying": "تلاش مجدد",
+  "done": "انجام شد",
+  "failed": "ناموفق",
+  "Menu reports open but its recorded control is unavailable": "منو باز است اما کنترل ثبت‌شده در دسترس نیست"
 };
 export const lang=localStorage.getItem("wb_language")==="fa"?"fa":"en";
 document.documentElement.lang=lang;

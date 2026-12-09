@@ -370,15 +370,29 @@
      throw original;
    }
  }
+ // Read-only state probe. Never return page text, input values or cookies.
+ function workflowProbe(args){
+   const step=args.step;
+   try{
+     const e=workflowTarget(step,args);
+     if(!safe(e)||!visible(e))return {available:false};
+     return {available:true,expanded:e.getAttribute("aria-expanded"),
+       matches:step.operation==="range"?sliderValue(e)!==null&&Number(sliderValue(e))===Number(step.fixed_value):
+         step.operation==="choose"?e.matches("select")&&e.value===step.fixed_value:
+         step.operation==="verify"?valueOf(e,step.check)===step.fixed_value:false};
+   }catch(e){return {available:false,reason:e.message}}
+ }
  async function workflow(args){
    let aborted=false;cancel=()=>{aborted=true};
    try{
      if(!Array.isArray(args.steps)||args.steps.length>50)throw Error("Invalid workflow");
-     for(const step of args.steps){
+     for(const [index,step] of args.steps.entries()){
+       if(args.reasoning_preset&&step.operation==="click"&&["range","choose"].includes(args.steps[index+1]?.operation)&&workflowProbe({...args,step:args.steps[index+1]}).available)continue;
        if(aborted)throw Error("Workflow cancelled");
-       let e;
-       for(let n=0;n<30;n++){try{e=workflowTarget(step,args);break}catch{await sleep(100)}}
-       if(!e||!safe(e))throw Error("Action target missing or protected");
+       let e,why="Element not found";
+       for(let n=0;n<30;n++){if(aborted)throw Error("Workflow cancelled");try{e=workflowTarget(step,args);break}catch(err){why=err.message;await sleep(100)}}
+       if(!e||!safe(e))throw Error("Action target missing or protected: "+why+" (page: "+context+")");
+       if(args.reasoning_preset&&["range","choose","verify"].includes(step.operation)&&workflowProbe({...args,step}).matches)continue;
        if(step.operation!=="verify"&&(e.disabled||e.getAttribute("aria-disabled")==="true"))throw Error("Action target disabled");
        e.scrollIntoView({block:"nearest"});
        if(step.operation==="verify"){
@@ -463,7 +477,7 @@
    uiLang=m.language==="fa"?"fa":"en";
    context=m.args?.session?phaseFor(m.args):'any';
    if(cancel&&m.command!=='chat_snapshot'){reply({error:'Tab is busy'});return}
-   const task=m.command==='chat_prepare'?prepare(m.args):m.command==='chat_submit'?submit(m.args):m.command==='chat_snapshot'?Promise.resolve(snapshot(m.args)):m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));
+   const task=m.command==='chat_prepare'?prepare(m.args):m.command==='chat_submit'?submit(m.args):m.command==='chat_snapshot'?Promise.resolve(snapshot(m.args)):m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow_probe'?Promise.resolve(workflowProbe(m.args)):m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));
    task.then(result=>reply({result}),e=>reply({error:e.message}));return true;
  });
 })();
