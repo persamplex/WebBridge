@@ -13,7 +13,7 @@
    busy:()=>false,
    capture:(role,manual=false)=>frameSend("local_capture",{role,manual,captureScope:capturePhase,session:config(),elements:model?.elements||{}}),
    testLocator:(loc,index=null,highlight=true)=>frameSend("local_test",{locator:loc,index,highlight,phase:currentPhase(),session:config(),elements:model?.elements||{}}),
-   record:(preset=false)=>frameSend("local_record",{preset,captureScope:capturePhase,session:config(),elements:model?.elements||{}}),
+   record:(preset=false,manual=false)=>frameSend("local_record",{preset,manual,captureScope:capturePhase,session:config(),elements:model?.elements||{}}),
    workflow:args=>frameSend("local_workflow",{...args,session:config(),elements:model?.elements||{}})
  };
  const host={style:{set display(value){}}};
@@ -199,7 +199,7 @@
          const row=el("div","rule-condition");const top=el("div","rule-heading");top.append(ruleSelect(conditionKinds,c.kind,v=>{c.kind=v;render()}),btn("×",()=>{if(group.conditions.length>1){group.conditions.splice(ci,1);render()}},"btn danger-link"));row.append(top);
          if(["exists","missing"].includes(c.kind)){
            const field=ruleInput(c.selector,"CSS selector",v=>c.selector=v);field.dir="ltr";row.append(field);
-           const captureRow=el("div","row");captureRow.append(btn(t("Capture element"),()=>run(t("Capture alternative element…"),async()=>{const selected=await tools.capture("condition");const selector=selected.selectors.find(x=>!x.startsWith("body > "))||selected.selectors[0];if(!selector)throw Error("Missing locator");c.selector=selector;note(t("Element found"))})),btn(t("Test"),async()=>{try{const snap=await send("local_rule_snapshot",{elements:model.elements,session:config(),fallback:{enabled:true,rules:[{...rule,enabled:true}]}});const state=snap.selectorStates?.[c.selector];note(state===true?t("Element found"):state===false?t("Element absent or hidden"):t("Invalid selector"),state!==true)}catch(e){note(e.message,true)}}));row.append(captureRow);
+           const captureRow=el("div","row");captureRow.append(btn(t("Capture element"),()=>run(t("Capture alternative element…"),async()=>{const selected=await tools.capture("condition",true);const selector=selected.selectors.find(x=>!x.startsWith("body > "))||selected.selectors[0];if(!selector)throw Error("Missing locator");c.selector=selector;note(t("Element found"))})),btn(t("Test"),async()=>{try{const snap=await send("local_rule_snapshot",{elements:model.elements,session:config(),fallback:{enabled:true,rules:[{...rule,enabled:true}]}});const state=snap.selectorStates?.[c.selector];note(state===true?t("Element found"):state===false?t("Element absent or hidden"):t("Invalid selector"),state!==true)}catch(e){note(e.message,true)}}));row.append(captureRow);
          }else if(c.kind==="no_response"){row.append(ruleInput(c.seconds,"seconds short",v=>c.seconds=v,"number"))}
          row.append(toggleRow("NOT",c.negate,v=>c.negate=v));g.append(row);
        });
@@ -250,10 +250,10 @@
     const loc=model.elements[role],res=results[role];const card=el("div","element"+(res?.ok===false?" fail":res?.scopeMismatch?" scope-warning":res?.ok?" good":loc?" mapped":""));
     const row=el("div","element-head"),title=el("div");const titleText=el("div","element-title");titleText.append(el("span","dot"),document.createTextNode(label));title.append(titleText,el("div","sub",loc?formatNum(1+(loc.hints?.length||0))+t(" saved locators · ")+[...new Set([loc,...(loc.hints||[])].map(g=>t(g.phase||"any")))].join(" / ")+(res?.scopeMismatch?t(" · Scope mismatch"):res?.ok?t(" · Tested"):res?.ok===false?t(" · Failed"):t(" · Saved")):required?t("Required"):t("Optional")));row.append(title,btn(loc?t("Recapture"):t("Capture"),()=>pick(role),loc?"btn":"btn primary"));card.append(row);
     const actionRole=["send","stop","new_chat","private_chat"].includes(role);
-    if(actionRole){
+    {
       const options=el("div","detection-row");
       options.append(btn(t("Capture custom control"),()=>pick(role,false,true),"btn"));
-      if(loc){
+      if(loc&&actionRole){
         const mode=ruleSelect([["strict","Strict"],["adaptive","Adaptive"],["high","High sensitivity"]],loc.detection||"strict",value=>run(t("Saving settings…"),async()=>{
           const copy=structuredClone(model.elements[role]);copy.detection=value;await saveElement(role,copy);
           try{results[role]={...await tools.testLocator(copy,null,false),ok:true}}catch(e){results[role]={ok:false,error:e.message}}
@@ -261,12 +261,12 @@
         mode.setAttribute("aria-label",t("Detection sensitivity"));options.append(mode);
       }
       card.append(options);
-      if(loc&&(loc.detection||"strict")!=="strict"){
+      if(actionRole&&loc&&(loc.detection||"strict")!=="strict"){
         card.append(el("p","sub",loc.signature?t("Uses saved control identity and surrounding structure. Ambiguous matches are rejected."):t("Recapture once to save an adaptive signature. Stable attributes can already match across tag changes.")));
       }
     }
     if(loc){
-     const controls=el("div","row");controls.append(btn(t("Test"),()=>test(role)),btn(t("+ Hint"),()=>pick(role,true)),btn(openGroups.has(role)?t("Hide hints"):t("Hints"),()=>{openGroups.has(role)?openGroups.delete(role):openGroups.add(role);render()}));card.append(controls);
+     const controls=el("div","row");controls.append(btn(t("Test"),()=>test(role)),btn(t("+ Hint"),()=>pick(role,true)),btn(t("+ Custom hint"),()=>pick(role,true,true)),btn(openGroups.has(role)?t("Hide hints"):t("Hints"),()=>{openGroups.has(role)?openGroups.delete(role):openGroups.add(role);render()}));card.append(controls);
      if(res)showResult(role,res,card);
      const deleteRow=el("div","mapping-delete");deleteRow.append(btn(t("Delete element"),()=>{if(confirm(t("Remove all locators for ")+label+"?"))void run(t("Removing element…"),()=>saveElement(role,null))},"btn danger-link"));card.append(deleteRow);
      if(role==="reasoning")card.append(el("p","sub",t("Capture only the visible reasoning text, not the entire chat turn. Optional if the site exposes recognizable reasoning elements.")));
@@ -295,6 +295,10 @@
       const recorded=await tools.record(true);
       model=await send("workflow",{name:model.name,version:model.version,action:name,steps:recorded});note(t("Preset saved. Test it before validation."));
     })));
+    box.append(btn(t("Capture custom control"),()=>run(t("Recording action…"),async()=>{
+      const recorded=await tools.record(true,true);
+      model=await send("workflow",{name:model.name,version:model.version,action:name,steps:recorded});note(t("Preset saved. Test it before validation."));
+    })));
     if(steps)box.append(btn(t("Test preset"),()=>run(t("Replaying action…"),async()=>{
       await tools.workflow({steps,value:"",reasoning_preset:true});note(t("Preset replay and verification succeeded"));
     })));
@@ -306,6 +310,9 @@
   actionRow.append(input,btn(t("Record"),()=>run(t("Recording action…"),async()=>{
     if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}$/.test(actionName))throw Error(t("Enter an action name"));
     const steps=await tools.record(actionName.startsWith("reasoning_"));model=await send("workflow",{name:model.name,version:model.version,action:actionName,steps});note(t("Recorded ")+steps.length+t(" steps"));
+  })));actionRow.append(btn(t("Capture custom control"),()=>run(t("Recording action…"),async()=>{
+    if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}$/.test(actionName))throw Error(t("Enter an action name"));
+    const steps=await tools.record(actionName.startsWith("reasoning_"),true);model=await send("workflow",{name:model.name,version:model.version,action:actionName,steps});note(t("Recorded ")+steps.length+t(" steps"));
   })));workflow.append(actionRow);
   const val=el("input");val.placeholder=t("Optional replay input");val.value=actionValue;val.addEventListener("input",()=>actionValue=val.value);val.disabled=busy;workflow.append(val);
   for(const [name,steps] of Object.entries(model.workflows||{})){const r=el("div","actionrow");r.append(el("span","",name+" · "+steps.length+t(" steps")),btn(t("Run"),()=>run(t("Replaying action…"),async()=>{await tools.workflow({steps,value:actionValue,reasoning_preset:name.startsWith("reasoning_")});note(t("Action completed"))})));workflow.append(r)}view.append(workflow);

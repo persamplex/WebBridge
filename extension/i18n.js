@@ -679,7 +679,12 @@ globalThis.WB_I18N=(()=> {
   "Conversation tab expired. Start a new conversation or send complete history.": "مهلت تب گفتگو تمام شده است. گفتگوی جدید شروع کنید یا تاریخچه کامل را ارسال کنید.",
   "Conversation tab is expiring; start a new conversation": "تب گفتگو در حال بسته شدن است؛ گفتگوی جدید شروع کنید.",
   "Composer text changed before submission; message not sent": "متن کادر پیام پیش از ارسال تغییر کرد؛ پیام ارسال نشد",
-  "Website is still generating; message not sent": "سایت هنوز در حال تولید است؛ پیام ارسال نشد"
+  "Website is still generating; message not sent": "سایت هنوز در حال تولید است؛ پیام ارسال نشد",
+  "+ Custom hint": "+ نشانگر سفارشی",
+  "Custom control not recorded. Enable Capture custom control.": "کنترل ثبت نشد؛ حالت ثبت کنترل سفارشی را فعال کنید.",
+  "Waiting in model queue…": "در صف اجرای مدل…",
+  "Finding message input…": "در حال یافتن کادر پیام…",
+  "Message inserted": "پیام وارد شد"
 };
  let lang="en";
  const translate=(value,locale)=>locale==="fa"?(dictionary[value]??value):value;

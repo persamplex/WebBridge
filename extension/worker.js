@@ -232,15 +232,17 @@ async function rpc(ws,m){
     const tab=await chrome.tabs.create({url:home.href,active:false});
     const job={tab:tab.id,ws,cancelled:false,origin:url.origin};jobs.set(m.id,job);
     try{
-      await waitForTab(tab.id);checkJob(job);
+      checkJob(job);
       const args={...m.args,strategy:m.args.private?"private":"home",home_url:home.href};
       // A newly opened home page already represents a fresh chat. No New chat button required.
-      if(m.args.private)await startSession(job,args);
+      if(m.args.private){await waitForTab(tab.id);await startSession(job,args)}
       else{
         let ready=false;
-        for(let i=0;i<35;i++){
-          try{const snap=await agentCall(job,"chat_snapshot",args),h=await agentCall(job,"health",args);if(h.elements.input==="available"&&snap.responses.length===0){ready=true;break}}catch{}
-          await pause(300);
+        const until=Date.now()+25000;
+        while(Date.now()<until){
+          checkJob(job);
+          try{if((await agentCall(job,"chat_ready",args)).ready){ready=true;break}}catch(e){if(/outside the approved origin/.test(e.message)){const current=await chrome.tabs.get(tab.id);if(current.url&&current.url!=="about:blank"&&current.status==="complete")throw e}}
+          await pause(150);
         }
         if(!ready)throw Error("Could not verify an empty conversation on the Home URL");
       }
@@ -509,6 +511,7 @@ async function runChat(job,args,reply){
  const started=Date.now(),deadline=started+90000;
  const noResponseMs=args.allow_recovery&&args.recovery?.enabled?Math.max(10000,Math.min(90000,(args.recovery.no_response_seconds||55)*1000)):55000;
  let baseline;
+ reply("rpc_progress",{phase:"preparing_input",reasoning:"",stop:false});
  if(args.allow_recovery&&args.fallback?.enabled){
    const initial=await agentCall(job,"chat_snapshot",args);
    await checkFallback(job,args,reply,"before_send",initial,{elapsed:0,answer:""});
@@ -518,14 +521,16 @@ async function runChat(job,args,reply){
    checkJob(job);try{baseline=await agentCall(job,"chat_prepare",args);break}catch(e){if(!/not found|Missing locator|Receiving end|message port|Input unavailable/i.test(e.message))throw e;await pause(250)}
  }
  if(!baseline)throw Error("Input not found on current page. Capture a Home or In-chat hint.");
+ reply("rpc_progress",{phase:"input_ready",reasoning:"",stop:false,elapsed_ms:Date.now()-started,prepare_ms:baseline.prepare_ms,paste_ms:baseline.paste_ms,snapshot_ms:baseline.snapshot_ms,chars:args.prompt.length});
  reply("rpc_progress",{phase:"sending",reasoning:"",stop:false});
+ const sendStarted=Date.now();
  job.submissionAttempted=true;
  try{await agentCall(job,"chat_submit",args,false)}catch(e){
    if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
    // The click may have navigated the document; never submit a second time.
  }
  job.submitted=true;job.submitAt=Date.now();
- reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false});
+ reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,elapsed_ms:Date.now()-sendStarted});
  let last="",changed=Date.now(),sawStop=false,lastError="",reasoning="",progressKey="";
  const oldReasoning=new Map();for(const r of baseline.reasoning||[])oldReasoning.set(r.text,(oldReasoning.get(r.text)||0)+1);
  const oldCounts=new Map();for(const r of baseline.responses)oldCounts.set(r.text,(oldCounts.get(r.text)||0)+1);
@@ -620,6 +625,10 @@ async function runWorkflow(job,args,reply=()=>{}){
  if(!Array.isArray(args.steps)||args.steps.length>50)throw Error("Invalid workflow");
  const report=(i,status)=>reply("rpc_progress",{phase:"workflow",reasoning:"",stop:false,action:args.action||"workflow",step:i+1,total:args.steps.length,operation:args.steps[i].operation,status});
  const probe=step=>agentCall(job,"workflow_probe",{...args,step});
+ if(args.reasoning_preset&&args.steps.length===2&&args.steps[0].operation==="click"&&args.steps[1].operation==="verify"&&["class","aria-checked","aria-selected","aria-pressed","aria-valuenow","aria-valuetext"].includes(args.steps[1].check)){
+   const state=await probe(args.steps[1]);
+   if(state.available&&state.matches){report(0,"skipped");report(1,"skipped");return {status:"completed",steps:2}}
+ }
  const perform=async step=>{
    const before=await agentCall(job,"chat_snapshot",args);
    try{await agentCall(job,"workflow",{...args,steps:[step]},false)}catch(e){

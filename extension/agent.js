@@ -21,7 +21,7 @@
  const sendIdentity=e=>/\b(?:send|submit|composer-send)\b|ارسال|发送/iu.test(controlIdentity(e));
  function customTarget(e,manual=false){
    if(!visible(e)||!(e instanceof HTMLElement)||e.matches('html,body,main,nav,header,footer,form,textarea,input,select,[contenteditable=true]')||e.closest('[data-webbridge-ui], [data-message-author-role=user], [data-message-author-role=assistant]'))return false;
-   if(e.querySelector('textarea,input,select,[contenteditable=true],button,a[href],[role=button]'))return false;
+   if(e.querySelector('textarea,input,select,[contenteditable=true]')||(!manual&&e.querySelector('button,a[href],[role=button]')))return false;
    const r=e.getBoundingClientRect();
    if(r.width<8||r.height<8||r.width>Math.min(innerWidth*.9,640)||r.height>180)return false;
    if(blockedAction(e))return false;
@@ -31,7 +31,7 @@
    if(!visible(e)||e.closest('[data-webbridge-ui]')||blockedAction(e))return false;
    if(role==="send"&&stopIdentity(e)||role==="stop"&&sendIdentity(e))return false;
    if(e.matches(nativeControl))return true;
-   if(e.closest(nativeControl))return false;
+   if(!manual&&e.closest(nativeControl))return false;
    return customTarget(e,manual);
  }
  function pickAction(e){
@@ -72,7 +72,7 @@
  }
  function selectors(e,role,manual=false){
    const out=[];
-   if(e.id&&!['response','reasoning'].includes(role)) out.push('#'+esc(e.id));
+   if(e.id&&(manual||!['response','reasoning'].includes(role))) out.push('#'+esc(e.id));
    for(const a of ['data-message-author-role','data-author-role','data-role','data-testid','data-test','aria-label','title','placeholder','name','role']){
      const v=e.getAttribute(a);
      if(v && v.length<150) out.push(e.localName+'['+a+'="'+v.replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"]');
@@ -88,15 +88,15 @@
    }
    let path=[],p=e;
    while(p&&p!==document.body){let tag=p.localName;let n=1,q=p;while(q.previousElementSibling){q=q.previousElementSibling;if(q.localName===tag)n++}path.unshift(tag+':nth-of-type('+n+')');p=p.parentElement}
-   if(!['response','reasoning'].includes(role))out.push('body > '+path.join(' > '));
-   return {selectors:[...new Set(out)].filter(s=>{try{return [...document.querySelectorAll(s)].includes(e)}catch{return false}}).slice(0,12),tag:e.localName,role,...(actionRoles.includes(role)?{signature:elementSignature(e),custom_control:manual||!e.matches(nativeControl)}:{}),...((role==='private_indicator'||role==='action_option')&&e.innerText?.trim()?{expected_text:e.innerText.trim().replace(/\s+/g,' ').slice(0,300)}:{})};
+   if(manual||!['response','reasoning'].includes(role))out.push('body > '+path.join(' > '));
+   return {selectors:[...new Set(out)].filter(s=>{try{return [...document.querySelectorAll(s)].includes(e)}catch{return false}}).slice(0,12),tag:e.localName,role,...(actionRoles.includes(role)?{signature:elementSignature(e),custom_control:manual||!e.matches(nativeControl)}:manual?{custom_control:true}:{}),...((role==='private_indicator'||role==='action_option')&&e.innerText?.trim()?{expected_text:e.innerText.trim().replace(/\s+/g,' ').slice(0,300)}:{})};
  }
  function roleMatch(e,role,manual=false){
    if(!visible(e)||e.closest('[data-webbridge-ui]'))return false;
    if(role==="input")return e.matches('textarea,input[type=text],input:not([type]),input[type=search]')||(e.isContentEditable&&!e.parentElement?.isContentEditable);
    if(actionRoles.includes(role))return actionMatch(e,role,manual);
    if(role==="reasoning")return !e.matches("html,body,main,nav,header,footer")&&!e.closest('[data-role="user"],[data-message-author-role="user"]')&&!!(e.innerText||"").trim();
-   if(role==="response")return !e.closest(control)&&!e.matches('html,body,main,nav,header,footer,[role=log]')&&!e.closest('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('textarea,[contenteditable=true],input[type=text]')&&!!(e.innerText||e.textContent||"").trim();
+   if(role==="response")return (manual||!e.closest(control))&&!e.matches('html,body,main,nav,header,footer,[role=log]')&&!e.closest('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('textarea,[contenteditable=true],input[type=text]')&&!!(e.innerText||e.textContent||"").trim();
    return true;
  }
  // A scope is an execution constraint, not proof that the element is absent.
@@ -172,8 +172,10 @@
    throw Error('Element not found; add a hint or recapture');
  }
  function find(loc,multiple=false){const r=resolve(loc,multiple);return multiple?r.matches:r.matches[0]}
- function testLocator(loc,only=null,highlight=true){
-   const result=resolve(loc,["response","reasoning"].includes(loc.role),only,true),target=result.matches.at(-1);
+ function testLocator(loc,only=null,highlight=true,args=null){
+   let result;
+   if(loc.role==="send"&&only===null&&args?.elements?.input){try{const e=sendTarget({...args,elements:{...args.elements,send:loc}});let normal;try{normal=resolve(loc)}catch{}result=normal?.matches[0]===e?normal:{matches:[e],selector:"composer-local saved selector",index:0,phase:loc.phase,currentPhase:context,scopeMismatch:false,relaxed:false}}catch{}}
+   result=result||resolve(loc,["response","reasoning"].includes(loc.role),only,true);const target=result.matches.at(-1);
    const info={index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,preview:loc.role==="response"?responseText(target).slice(0,200):loc.role==="reasoning"?(target.innerText||"").trim().slice(0,200):"",disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true",phase:result.phase,currentPhase:result.currentPhase,scopeMismatch:result.scopeMismatch,relaxed:result.relaxed,adaptive:!!result.adaptive,confidence:result.confidence??null};
    if(!highlight)return info;
    target.scrollIntoView({block:"nearest",behavior:"smooth"});
@@ -195,7 +197,7 @@
      const hint=document.createElement('span');hint.textContent=tr("WebBridge · Select ")+roleLabel(role)+tr(" · Esc to cancel");
      abort.textContent=tr("Cancel");abort.style.cssText='margin-left:10px;padding:5px 8px;background:#25384b;color:white;border:1px solid #53667c;border-radius:5px;font:12px system-ui;cursor:pointer';accept.textContent=tr("Select highlighted");accept.style.cssText='margin-left:10px;padding:5px 8px;background:#65e4c6;color:#102e28;border:0;border-radius:5px;font:600 12px system-ui;cursor:pointer';label.append(hint,accept,abort);
      label.dir=uiLang==="fa"?"rtl":"ltr";document.documentElement.append(box,label);
-     const pick=e=>actionRoles.includes(role)?(manual?(e instanceof HTMLElement?e:e.closest("svg")?.parentElement||e):pickAction(e)):role==="input"?(e.closest('textarea,input,[contenteditable=true],[contenteditable=plaintext-only]')||e):role==="response"?(e.closest('[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"],.markdown,.prose,[data-testid*="assistant"]')||e):e;
+     const pick=e=>manual&&role!=="input"?(e instanceof HTMLElement?e:e.closest("svg")?.parentElement||e):actionRoles.includes(role)?pickAction(e):role==="input"?(e.closest('textarea,input,[contenteditable=true],[contenteditable=plaintext-only]')||e):role==="response"?(e.closest('[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"],.markdown,.prose,[data-testid*="assistant"]')||e):e;
      function draw(e){selected=e;if(!roleMatch(e,role,manual)){box.style.opacity='0';hint.textContent=role==='response'?tr("Select response text, not a control · Esc to cancel"):tr(manual?"Select a small safe control · ↑ parent / ↓ child":"Select a clickable control · ↑ parent / ↓ child");return}box.style.opacity='1';const r=e.getBoundingClientRect();Object.assign(box.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});hint.textContent=tr("WebBridge · Select ")+roleLabel(role)+tr(" · Esc to cancel")+tr(" · ↑ parent / ↓ child")}
      function move(e){if(e.target.closest('[data-webbridge-ui]'))return;if(e.target!==hovered){hovered=e.target;level=0;draw(pick(hovered))}}
      function cleanup(){clearTimeout(timer);clearInterval(watch);box.remove();label.remove();window.removeEventListener('pointermove',move,true);window.removeEventListener('click',click,true);window.removeEventListener('keydown',key,true);window.removeEventListener('pagehide',leave);cancel=null}
@@ -374,8 +376,28 @@
    if(stop&&!ids.has(stop))ids.set(stop,++seq);
    return {doc:docId,phase:context,responses,selectorStates,reasoning:reasoningRows.slice(-100),thinking:observed.at(-1)?.pending===true,stop:stop?String(ids.get(stop)):null,stopNamed:!!stop&&/(?:\bstop\b|توقف|قطع پاسخ)/iu.test([stop.getAttribute("data-testid"),stop.getAttribute("aria-label"),stop.getAttribute("title"),stop.innerText].filter(Boolean).join(" ")),complete,url:location.href};
  } 
+ function sendTarget(args){
+   const loc=args.elements?.send;if(!loc)throw Error("Missing locator");
+   const input=find(args.elements.input);
+   const usable=e=>actionMatch(e,"send",true)&&!knownStopIcon(e,args.elements.stop)&&!stopIdentity(e);
+   const groups=[loc,...(loc.hints||[])].filter(g=>!g.phase||g.phase==="any"||g.phase===context||context==="any");
+   const strong=s=>!/^body\s*>/.test(s)&&!/^[a-z][a-z0-9-]*\[role=["']button["']\]$/i.test(s)&&(/\.(?:[^.\s]+)|#|\[(?:data-testid|data-test|aria-label|title|name)=/.test(s));
+   for(let p=input.parentElement,depth=0;p&&depth<7&&p!==document.body;p=p.parentElement,depth++){
+     if(p.querySelectorAll('textarea,[contenteditable=true]').length>1)break;
+     for(const g of groups){
+       for(const selector of g.selectors.filter(strong)){
+         let matches;try{matches=[...p.querySelectorAll(selector)].filter(e=>usable(e)&&(e.localName===g.tag||["adaptive","high"].includes(loc.detection))&&(!g.signature?.label||!actionLabel(e)||g.signature.label===actionLabel(e))&&(!g.signature?.icon||elementSignature(e).icon===g.signature.icon)&&(!g.expected_text||normalized(e.innerText)===normalized(g.expected_text)))}catch{continue}
+         if(matches.length===1)return matches[0];
+         if(matches.length>1)break;
+       }
+     }
+   }
+   const e=find(loc);
+   if(!usable(e))throw Error("Send target is a Stop control or protected");
+   return e;
+ }
  function stopControl(args){
-   let send=null;try{send=find(args.elements.send)}catch{}
+   let send=null;try{send=sendTarget(args)}catch{}
    const identity=e=>[e.getAttribute("data-testid"),e.getAttribute("aria-label"),e.getAttribute("title"),e.innerText].filter(Boolean).join(" ");
    const active=e=>visible(e)&&!e.disabled&&e.getAttribute("aria-disabled")!=="true";
    const named=e=>/(?:^|[\s_-])(?:stop(?:[\s_-](?:generating|generation|response))?|cancel generation)(?:$|[\s_-])|توقف (?:تولید|پاسخ)|قطع پاسخ/iu.test(identity(e))&&!/stop recording|stop listening|stop voice/i.test(identity(e));
@@ -404,13 +426,13 @@
  }
  async function prepare(args){
    context=phaseFor(args);
-   const baseline=snapshot(args),input=find(args.elements.input);
+   const started=performance.now(),input=find(args.elements.input),baseline=snapshot(args),snapshotMs=Math.round(performance.now()-started);
    if(baseline.stop||baseline.thinking)throw Error('Website is still generating. Wait or stop it before sending another message.');
    if(input.disabled||input.readOnly)throw Error('Input unavailable');
-   input.focus();
+   const pasteStart=performance.now();input.focus();
    if(input.isContentEditable){input.textContent=args.prompt;input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:args.prompt}))}
    else{const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(input,args.prompt);input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}))}
-   return baseline;
+   return {...baseline,prepare_ms:Math.round(performance.now()-started),snapshot_ms:snapshotMs,paste_ms:Math.round(performance.now()-pasteStart)};
  }
  function knownStopIcon(e,loc){
    if(!loc)return false;
@@ -421,11 +443,11 @@
    let lastError="";
    for(let i=0;i<35;i++){
      context=phaseFor(args);let e;
-     try{e=find(args.elements.send)}catch(err){lastError=err.message}
+     try{e=sendTarget(args)}catch(err){lastError=err.message}
      if(e&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!stopIdentity(e)&&!knownStopIcon(e,args.elements.stop)&&!e.closest('[inert]')&&getComputedStyle(e).pointerEvents!=='none'){
        // Resolve again immediately before clicking. A framework may have swapped
        // the icon/control after filling the composer. Never acknowledge a vanished target.
-       let current;try{current=find(args.elements.send)}catch(err){lastError=err.message;await sleep(100);continue}
+       let current;try{current=sendTarget(args)}catch(err){lastError=err.message;await sleep(100);continue}
        if(current!==e||!e.isConnected){await sleep(100);continue}
        const input=find(args.elements.input),value=input.isContentEditable?input.textContent:input.value;
        if(value!==args.prompt)throw Error("Composer text changed before submission; message not sent");
@@ -478,21 +500,21 @@
  const sliderSelector='input[type=range],[role=slider]';
  const optionSelector='button,a,[role=button],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=option],[role=radio],[role=tab],input[type=checkbox],input[type=radio]';
  const verifyAttrs=["aria-valuetext","aria-valuenow","aria-checked","aria-selected","aria-pressed","data-state"];
- const valueOf=(e,attr)=>attr==="text"?(e.innerText||e.textContent||"").trim().replace(/\s+/g," "):e.getAttribute(attr);
+ const valueOf=(e,attr)=>attr==="class"?[...e.classList].sort().join(" "):attr==="text"?(e.innerText||e.textContent||"").trim().replace(/\s+/g," "):e.getAttribute(attr);
  const sliderValue=e=>e.matches('input[type=range]')?e.value:e.getAttribute('aria-valuenow');
- function record(preset=false){
+ function record(preset=false,manual=false){
    return new Promise((resolve,reject)=>{
-     const steps=[];let verifying=false,route=location.href;
+     const steps=[];let verifying=false,route=location.href,custom=manual;
      const overlay=document.createElement("div");overlay.dataset.webbridgeUi="record";
      overlay.style.cssText="position:fixed;top:15px;right:15px;z-index:2147483647;background:#132134;color:#e9f2fb;border:1px solid #65e4c6;border-radius:12px;padding:12px;font:13px system-ui;box-shadow:0 6px 25px #0006;display:flex;align-items:center;gap:12px;max-width:90vw";
      const label=document.createElement("span");
      const makeButton=(text)=>{const b=document.createElement("button");b.textContent=tr(text);b.style.cssText="background:#65e4c6;color:#102e28;border:0;border-radius:7px;padding:8px;cursor:pointer";return b};
-     const done=makeButton("Finish"),verify=makeButton("Verify selection"),abort=makeButton("Cancel");
-     const refresh=()=>{label.textContent=verifying?tr("Click the selected mode indicator"):tr("● Recording · ")+steps.length+tr(" steps");done.disabled=preset&&(!steps.length||!["verify","range","choose"].includes(steps.at(-1).operation))};
-     overlay.append(label,verify,done,abort);overlay.dir=uiLang==="fa"?"rtl":"ltr";document.documentElement.append(overlay);refresh();
+     const done=makeButton("Finish"),verify=makeButton("Verify selection"),abort=makeButton("Cancel"),customButton=makeButton("Capture custom control");
+     const refresh=()=>{customButton.setAttribute("aria-pressed",String(custom));customButton.style.background=custom?"#65e4c6":"#344d60";customButton.style.color=custom?"#102e28":"white";label.textContent=verifying?tr("Click the selected mode indicator"):tr("● Recording · ")+steps.length+tr(" steps");done.disabled=preset&&(!steps.length||!["verify","range","choose"].includes(steps.at(-1).operation))};
+     overlay.append(label,customButton,verify,done,abort);overlay.dir=uiLang==="fa"?"rtl":"ltr";document.documentElement.append(overlay);refresh();
      const add=(e,operation,extra={},role="action")=>{
        if(steps.length>=50||!safe(e)||overlay.contains(e)||e.closest("[data-webbridge-ui]")||!visible(e))return;
-       const target=selectors(e,role);
+       const target=selectors(e,role,custom);if(!target.selectors.length)return;
        if(operation==="range"&&steps.at(-1)?.operation==="range"&&JSON.stringify(steps.at(-1).target.selectors)===JSON.stringify(target.selectors))steps.pop();
        steps.push({operation,target,...extra});refresh();
      };
@@ -501,16 +523,19 @@
        if(!e.isTrusted||overlay.contains(e.target))return;
        if(verifying){
          e.preventDefault();e.stopImmediatePropagation();
-         const target=e.target.closest(optionSelector+','+sliderSelector)||e.target;
+         const target=custom?pickAction(e.target):e.target.closest(optionSelector+','+sliderSelector)||e.target;
          if(!safe(target)||!visible(target))return;
-         const attr=verifyAttrs.find(a=>target.hasAttribute(a))||"text",v=valueOf(target,attr);
+         const attr=verifyAttrs.find(a=>target.hasAttribute(a))||(custom&&[...target.classList].some(c=>/(?:^|[-_])(?:selected|checked|active|pressed|enabled|on)(?:$|[-_])/i.test(c)&&!/(?:unselected|inactive|disabled)/i.test(c))?"class":"text"),v=valueOf(target,attr);
          if(!v||v.length>300){label.textContent=tr("Choose a visible selected-state indicator");return}
          if(["aria-checked","aria-selected","aria-pressed"].includes(attr)&&v!=="true"){label.textContent=tr("Choose a visible selected-state indicator");return}
          verifying=false;add(target,"verify",{check:attr,fixed_value:v});refresh();return;
        }
        if(e.target.closest(sliderSelector))return;
-       const t=e.target.closest(optionSelector);
-       if(t)add(t,"click",{},preset&&steps.length?"action_option":"action");
+       const t=custom?(e.target.closest(optionSelector)||pickAction(e.target)):e.target.closest(optionSelector);
+       if(t&&(!custom||actionMatch(t,"action_option",true)))add(t,"click",{},preset&&steps.length?"action_option":"action");
+       else if(custom){const exact=e.target instanceof HTMLElement?e.target:e.target.closest("svg")?.parentElement;if(exact&&customTarget(exact,true))add(exact,"click",{},preset&&steps.length?"action_option":"action");}
+       else label.textContent=tr("Custom control not recorded. Enable Capture custom control.");
+
      };
      const change=e=>{if(!e.isTrusted)return;if(e.target.matches('input[type=range]'))range(e.target);else if(e.target.matches("select")){if(preset)add(e.target,"choose",{fixed_value:e.target.value});else add(e.target,"select")}else if(!preset&&e.target.matches("textarea,input[type=text],input:not([type]),input[type=search]"))add(e.target,"fill")};
      const pointer=e=>{const target=e.target.closest('[role=slider]');if(target&&!verifying)setTimeout(()=>{if(overlay.isConnected)range(target)},120)};
@@ -519,6 +544,7 @@
      function leave(){cleanup();reject(Error("Page changed. Capture again on the current page."))}
      done.addEventListener("click",()=>{if(done.disabled)return;cleanup();resolve(steps)});
      verify.addEventListener("click",()=>{verifying=!verifying;refresh()});
+     customButton.addEventListener("click",()=>{custom=!custom;refresh()});
      abort.addEventListener("click",()=>{cleanup();reject(Error("Recording cancelled"))});
      const timer=setTimeout(()=>{cleanup();reject(Error("Recording timed out"))},75000);
      const watch=setInterval(()=>{if(location.href!==route||!overlay.isConnected)leave()},200);
@@ -595,7 +621,7 @@
          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value").set.call(e,step.fixed_value);
          e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}));await sleep(220);
          if(workflowTarget(step,args).value!==step.fixed_value)throw Error("Recorded selection could not be verified");
-       }else if(step.operation==="click")e.click();
+       }else if(step.operation==="click"){if(step.target.custom_control&&!actionMatch(e,"action_option",true))throw Error("Recorded custom control is no longer safe");e.click()}
        else if(step.operation==="fill"){
          if(!e.matches("textarea,input[type=text],input:not([type]),input[type=search]")&&!e.isContentEditable)throw Error("Invalid text target");
          if(e.isContentEditable)e.textContent=args.value;else{const proto=e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,"value").set.call(e,args.value)}
@@ -632,11 +658,11 @@
          const observed=phaseFor(m.data);
          work=capture(m.data.role,!!m.data.manual).then(loc=>({...loc,phase:m.data.captureScope==="auto"?autoCaptureScope(loc,m.data,observed):m.data.captureScope||"any"}));
        }
-       else if(m.operation==="local_test")work=Promise.resolve(testLocator(m.data.locator,m.data.index,m.data.highlight));
+       else if(m.operation==="local_test")work=Promise.resolve(testLocator(m.data.locator,m.data.index,m.data.highlight,m.data));
        else if(m.operation==="local_phase")work=Promise.resolve(phaseFor(m.data));
        else if(m.operation==="local_record"){
          const observed=phaseFor(m.data);
-         work=record(!!m.data.preset).then(steps=>steps.map(step=>({...step,target:{...step.target,phase:m.data.captureScope==="auto"?observed:m.data.captureScope||"any"}})));
+         work=record(!!m.data.preset,!!m.data.manual).then(steps=>steps.map(step=>({...step,target:{...step.target,phase:m.data.captureScope==="auto"?observed:m.data.captureScope||"any"}})));
        }
        else if(m.operation==="local_workflow")work=workflow(m.data);
        else throw Error("Unsupported Studio operation");
@@ -650,7 +676,7 @@
    uiLang=m.language==="fa"?"fa":"en";
    context=m.args?.session?phaseFor(m.args):'any';
    if(cancel&&m.command!=='chat_snapshot'){reply({error:'Tab is busy'});return}
-   const task=m.command==='chat_prepare'?prepare(m.args):m.command==='chat_submit'?submit(m.args):m.command==='chat_snapshot'?Promise.resolve(snapshot(m.args)):m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow_probe'?Promise.resolve(workflowProbe(m.args)):m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));
+   const task=m.command==='chat_ready'?Promise.resolve((()=>{const snap=snapshot(m.args);let ready=false;try{const input=find(m.args.elements.input);ready=!input.disabled&&!input.readOnly&&!snap.stop&&!snap.thinking&&snap.responses.length===0}catch{}return {ready}})()):m.command==='chat_prepare'?prepare(m.args):m.command==='chat_submit'?submit(m.args):m.command==='chat_snapshot'?Promise.resolve(snapshot(m.args)):m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow_probe'?Promise.resolve(workflowProbe(m.args)):m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));
    task.then(result=>reply({result}),e=>reply({error:e.message}));return true;
  });
 })();

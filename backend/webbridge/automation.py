@@ -81,7 +81,7 @@ class RecordedStep(BaseModel):
     key: str | None = None
     direction: int | None = None
     fixed_value: str | None = Field(default=None,max_length=300)
-    check: str | None = Field(default=None,pattern=r"^(text|aria-valuenow|aria-valuetext|aria-checked|aria-selected|aria-pressed|data-state)$")
+    check: str | None = Field(default=None,pattern=r"^(text|aria-valuenow|aria-valuetext|aria-checked|aria-selected|aria-pressed|data-state|class)$")
 
     def clean(self):
         item={"operation":self.operation,"target":self.target.model_dump()}
@@ -244,6 +244,7 @@ class Bridge:
         self.sessions, self.registry = sessions, registry
         self.pending = {}
         self.conversation_history = {}
+        self.conversation_prefixes = {}
         self.locks = defaultdict(asyncio.Lock)
         self.events = deque(maxlen=1500)
         self.key_rate = defaultdict(deque)
@@ -305,8 +306,10 @@ class Bridge:
         elif msg.get("type") == "rpc_progress":
             reasoning=msg.get("reasoning","")
             phase=msg.get("phase")
-            if isinstance(reasoning,str) and len(reasoning)<=100000 and phase in {"thinking","responding","generating","waiting","recovering","sending","workflow"}:
+            if isinstance(reasoning,str) and len(reasoning)<=100000 and phase in {"thinking","responding","generating","waiting","recovering","sending","workflow","preparing_input","input_ready"}:
                 progress={"reasoning":reasoning,"phase":phase,"stop":msg.get("stop") is True}
+                for field in ("elapsed_ms","prepare_ms","paste_ms","snapshot_ms","chars"):
+                    if type(msg.get(field)) is int and 0<=msg[field]<=1000000:progress[field]=msg[field]
                 if phase=="workflow":
                     if not (isinstance(msg.get("step"),int) and isinstance(msg.get("total"),int) and 1<=msg["step"]<=msg["total"]<=50 and msg.get("status") in {"running","skipped","retrying","done","failed"}):return
                     progress.update(action=str(msg.get("action","workflow"))[:60],step=msg["step"],total=msg["total"],operation=str(msg.get("operation",""))[:20],status=msg["status"])
@@ -351,6 +354,9 @@ class Bridge:
                         if on_delta: await on_delta(data)
                         continue
                     if kind=="progress":
+                        if data.get("phase")=="input_ready":
+                            await self.event("chat.input_ready",model["name"],rid," · ".join(f"{key}={data[key]}" for key in ("elapsed_ms","prepare_ms","paste_ms","snapshot_ms","chars") if key in data))
+                        if data.get("phase")=="waiting" and "elapsed_ms" in data:await self.event("chat.submitted",model["name"],rid,f'{data["elapsed_ms"]} ms')
                         if data.get("phase")=="recovering":await self.event("recovery.start",model["name"],rid)
                         if data.get("phase")=="workflow":
                             await self.event("workflow.step."+data["status"],model["name"],rid,f'{data["action"]} · {data["step"]}/{data["total"]} · {data["operation"]}')
@@ -746,7 +752,11 @@ class Bridge:
             created=int(datetime.now(timezone.utc).timestamp())
             include_reasoning=playground or payload.webbridge.include_reasoning
             async def execute(on_delta=None,on_progress=None):
+                queued=time.monotonic()
+                if self.locks[m["name"]].locked() and on_progress:await on_progress({"phase":"queued","reasoning":"","stop":False})
                 async with self.locks[m["name"]]:
+                    await self.event("chat.queue",m["name"],rid,f"{round((time.monotonic()-queued)*1000)} ms")
+
                     latest=await self.get(m["name"])
                     if latest["status"]!="ready": raise HTTPException(409,"Model configuration changed")
                     workflows=latest.get("workflows",{})
@@ -777,7 +787,16 @@ class Bridge:
                         message="Conversation supplied by the API client:\n\n"+"\n\n".join(f"{msg['role'].upper()}: {msg['content']}" for msg in payload.messages)
                     if protocol_context:
                         # Keep exact caller tool-result IDs and definitions; never forward credentials.
-                        message=jb.prompt(payload.messages,protocol)
+                        prefix_key=(namespace,mode,conversation)
+                        previous=self.conversation_prefixes.get(prefix_key)
+                        messages=payload.messages
+                        continuation=False
+                        if not opened["created"] and previous and previous[0]<len(messages) and history_hash(messages[:previous[0]])==previous[1]:
+                            suffix=messages[previous[0]:]
+                            if all(x["role"] in ("user","tool") for x in suffix):
+                                messages=suffix;continuation=True
+                        message=jb.prompt(messages,protocol,continuation=continuation)
+                        await self.event("chat.prompt_prepared",m["name"],rid,f"chars={len(message)} · turns={len(messages)} · continuation={continuation}")
                         if len(message)>200000:raise HTTPException(422,"Structured request exceeds browser prompt budget")
                     for steps,value,action in prepared:
                         await self.rpc(latest,"workflow",{"conversation":conversation,"steps":steps,"value":value,"action":action,"reasoning_preset":action.startswith("reasoning_"),"allow_recovery":True},timeout=120,on_progress=on_progress)
@@ -799,8 +818,12 @@ class Bridge:
                                 answer=await ask(jb.repair_prompt(protocol,str(e)[:160]),None,on_progress)
                     else:
                         result={"role":"assistant","content":answer,"finish_reason":"stop"}
+                    historical={k:v for k,v in result.items() if k not in ("finish_reason","refusal")}
+                    if protocol_context:
+                        rows=payload.messages+[historical]
+                        self.conversation_prefixes[(namespace,mode,conversation)]=(len(rows),history_hash(rows))
+                        while len(self.conversation_prefixes)>512:self.conversation_prefixes.pop(next(iter(self.conversation_prefixes)))
                     if not payload.webbridge.conversation_id:
-                        historical={k:v for k,v in result.items() if k not in ("finish_reason","refusal")}
                         signature=(namespace,mode,history_hash(payload.messages+[historical]))
                         previous=self.conversation_history.get(signature)
                         self.conversation_history[signature]=conversation if previous in (None,conversation) and signature not in self.conversation_history else (conversation if previous==conversation else False)
