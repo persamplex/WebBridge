@@ -1,5 +1,6 @@
 """Client-owned model editing protocol. Browser keys cannot edit other clients."""
 import asyncio
+import time
 import re
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -127,14 +128,15 @@ class Studio:
                     if config.get("strategy","current")!="current":
                         await b.start_session(m)
                     for expected in ("PING-731","PONG-842"):
-                        start=now();m["validation_stage"]="Waiting for "+expected;await b.save(m)
+                        start=now();started=time.monotonic();first_ms=None;m["validation_stage"]="Waiting for "+expected;await b.save(m)
                         count=0
                         async def observe(s):
-                            nonlocal count
+                            nonlocal count,first_ms
+                            if first_ms is None:first_ms=round((time.monotonic()-started)*1000)
                             count+=1
-                        result=await b.rpc(m,"chat",{"elements":m["elements"],"prompt":"Reply with exactly: "+expected},on_delta=observe)
+                        result=await b.rpc(m,"chat",{"elements":m["elements"],"prompt":"Reply with exactly: "+expected,"validation_expected":expected},on_delta=observe)
                         passed=isinstance(result,str) and result.strip()==expected and count>0
-                        m["validation"].append({"expected":expected,"actual":str(result)[:200],"started":start,"ended":now(),"stream_events":count,"passed":passed})
+                        m["validation"].append({"expected":expected,"actual":str(result)[:200],"started":start,"ended":now(),"stream_events":count,"first_ms":first_ms,"duration_ms":round((time.monotonic()-started)*1000),"passed":passed})
                         await b.save(m)
                         if not passed:break
                     m["status"]="ready" if len(m["validation"])==2 and all(r["passed"] for r in m["validation"]) else "error"

@@ -11,9 +11,9 @@
  };
  const tools={
    busy:()=>false,
-   capture:role=>frameSend("local_capture",{role}),
+   capture:role=>frameSend("local_capture",{role,captureScope:capturePhase,session:config(),elements:model?.elements||{}}),
    testLocator:(loc,index=null,highlight=true)=>frameSend("local_test",{locator:loc,index,highlight,phase:currentPhase(),session:config(),elements:model?.elements||{}}),
-   record:()=>frameSend("local_record"),
+   record:()=>frameSend("local_record",{captureScope:capturePhase,session:config(),elements:model?.elements||{}}),
    workflow:args=>frameSend("local_workflow",args)
  };
  const host={style:{set display(value){}}};
@@ -36,7 +36,8 @@
  $("language").textContent=WB_I18N.lang==="fa"?"EN":"فا";$("language").onclick=async()=>{if(busy)return;await toggle();location.reload()};
  const roles=[["input",t("Message input"),true],["send",t("Send button"),true],["response",t("Assistant response"),true],["stop",t("Stop generation"),false],["completion",t("Completion indicator"),false],["new_chat",t("New chat"),false],["private_chat",t("Private chat"),false],["private_indicator",t("Private mode indicator"),false]];
  let model=null,models=[],busy=false,results={},openGroups=new Set(),draftName="",actionName="",actionValue="",importFile=null;
- let lastModelPoll=0,currentURL=pageURL.href,capturePhase="any",polling=false,sessionDraft=null,validationRequest=false,livePhase=null;
+ let lastPhasePoll=0,lastModelPoll=0,currentURL=pageURL.href,capturePhase="auto",polling=false,sessionDraft=null,validationRequest=false,livePhase=null;
+ function phaseText(phase){return t(phase==="home"?"Home":phase==="chat"?"In chat":"Any page")}
  function currentPhase(){
    if(livePhase)return livePhase;
    const home=model?.session?.home_url||pageURL.origin;
@@ -56,6 +57,10 @@
    if(polling)return;polling=true;
    try{
      const page=await send("current_page");if(page.url!==currentURL){currentURL=page.url;livePhase=null;results={};if(!busy){note(t("Page changed. Check the mapping for this view."));try{livePhase=await send("local_phase",{session:config(),elements:model?.elements||{}})}catch{}render()}}
+     if(model&&!busy&&!page.busy&&Date.now()-lastPhasePoll>2500){
+       lastPhasePoll=Date.now();
+       try{const phase=await send("local_phase",{session:config(),elements:model.elements});if(phase!==livePhase){livePhase=phase;const label=panel.querySelector(".phase-summary");if(label)label.textContent=t("Current page")+": "+phaseText(phase)}}catch{}
+     }
      if(model&&!busy&&Date.now()-lastModelPoll>5000){
        lastModelPoll=Date.now();const list=await send("list"),fresh=list.find(x=>x.name===model.name);
        if(!fresh){model=null;models=list;results={};sessionDraft=null;note(t("Model not found"));render()}
@@ -79,7 +84,7 @@
    await run(hint?"Capture alternative element…":"Capture "+role+"…",async()=>{
     if(tools.busy())throw Error(t("Browser operation in progress"));
     host.style.display="none";let selected;
-    try{selected=await tools.capture(role);selected.phase=capturePhase}finally{host.style.display="block"}
+    try{selected=await tools.capture(role)}finally{host.style.display="block"}
     const loc=hint?structuredClone(model.elements[role]):{...selected,hints:[]};
     if(hint){loc.hints=loc.hints||[];if(loc.hints.length>=8)throw Error(t("Maximum eight hints per element"));if(loc.hints.some(h=>JSON.stringify(h.selectors)===JSON.stringify(selected.selectors)&&((h.phase||"any")===selected.phase))||(JSON.stringify(loc.selectors)===JSON.stringify(selected.selectors)&&(loc.phase||"any")===selected.phase))throw Error(t("This element is already captured"));loc.hints.push({selectors:selected.selectors,tag:selected.tag,phase:selected.phase,expected_text:selected.expected_text||null})}
     else if(model.elements[role]?.hints)loc.hints=model.elements[role].hints;
@@ -106,7 +111,7 @@
    const box=el("div","test-result"+(!res.ok?" fail-result":res.scopeMismatch?" scope-result":" ok-result"));
    box.append(el("strong","",statusText(res)));
    if(res.ok){
-     box.append(el("p","",t("Current page")+": "+t(res.currentPhase||"any")+" · "+t("Saved scope")+": "+t(res.phase||"any")));
+     box.append(el("p","",t("Current page")+": "+phaseText(res.currentPhase||"any")+" · "+t("Saved scope")+": "+phaseText(res.phase||"any")));
      if(res.scopeMismatch){box.append(el("p","",t("This element exists here, but the saved scope excludes this page. Enable it on both pages if it is the same control.")),btn(t("Use on all pages"),()=>setScope(role,res.index,"any"),"btn scope-button"))}
      if(res.relaxed)box.append(el("p","",t("Matched stable attribute after editor type changed")));
      if(res.preview)box.append(el("div","preview",res.preview));
@@ -125,8 +130,8 @@
   }
   const header=el("div","modelhead");const info=el("div");info.append(el("span","eyebrow",t("MODEL / ")+model.name),el("h2","",t("Element mapping")));header.append(info,el("span","pill "+model.status,WB_I18N.lang==="fa"?t(model.status):model.status.toUpperCase()));view.append(header,el("p","site",pageURL.hostname+" · v"+model.version));
   const settings=sessionDraft||config();
-  const phase=el("div","phase-card");phase.append(el("h3","",t("Page & conversation setup")),el("p","",t("Choose where a mapping works. Capture alternatives on the other page as hints.")));
-  const phaseRow=el("div","phase-row"),phaseSelect=el("select");for(const [v,optionLabel] of [["any",t("Any page")],["home",t("Home")],["chat",t("In chat")]])phaseSelect.append(new Option(optionLabel,v));phaseSelect.value=capturePhase;phaseSelect.disabled=busy;phaseSelect.onchange=()=>capturePhase=phaseSelect.value;phaseRow.append(el("span","sub",t("Capture scope")),phaseSelect);phase.append(phaseRow,el("p","phase-summary",t("Current page")+": "+t(currentPhase())));
+  const phase=el("div","phase-card");phase.append(el("h3","",t("Page & conversation setup")),el("p","",t("WebBridge detects the current page automatically. You can override the scope if needed.")));
+  const phaseRow=el("div","phase-row"),phaseSelect=el("select");for(const [v,optionLabel] of [["auto",t("Automatic (recommended)")],["any",t("Any page")],["home",t("Home")],["chat",t("In chat")]])phaseSelect.append(new Option(optionLabel,v));phaseSelect.value=capturePhase;phaseSelect.disabled=busy;phaseSelect.onchange=()=>capturePhase=phaseSelect.value;phaseRow.append(el("span","sub",t("Capture scope")),phaseSelect);phase.append(phaseRow,el("p","phase-summary",t("Current page")+": "+phaseText(currentPhase())));
   const h=el("input");h.value=settings.home_url;h.placeholder="https://website.example/";h.disabled=busy;h.addEventListener("input",()=>{sessionDraft={...settings,home_url:h.value,strategy:strategy.value,fresh_each_request:fresh.checked,quiet_seconds:Number(quiet.value),strict_completion:strict.checked}});
   phase.append(el("label","",t("Home URL (new empty conversation)")),h);
   const strategy=el("select");for(const [v,optionLabel] of [["current",t("Keep current conversation")],["home",t("Open Home URL")],["button",t("Click New chat / recorded action")],["private",t("Private chat / recorded action")]])strategy.append(new Option(optionLabel,v));strategy.value=settings.strategy;strategy.disabled=busy;phase.append(el("label","",t("Fresh chat strategy")),strategy);
@@ -160,12 +165,12 @@
     view.append(card)
   }
   const workflow=el("div","section");workflow.append(el("h3","",t("Reusable actions")),el("p","",t("Record website controls without leaving this page. Input values are not stored.")));
-  const actionRow=el("div","row"),input=el("input");input.placeholder=t("e.g. thinking_mode");input.value=actionName;input.addEventListener("input",()=>actionName=input.value);input.disabled=busy;actionRow.append(input,btn(t("Record"),()=>run(t("Recording action…"),async()=>{if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}$/.test(actionName))throw Error(t("Enter an action name"));if(tools.busy())throw Error(t("Tab is busy"));host.style.display="none";let steps;try{steps=await tools.record();steps=steps.map(s=>({...s,target:{...s.target,phase:capturePhase}}))}finally{host.style.display="block"}model=await send("workflow",{name:model.name,version:model.version,action:actionName,steps});note(t("Recorded ")+steps.length+t(" steps"))})));workflow.append(actionRow);
+  const actionRow=el("div","row"),input=el("input");input.placeholder=t("e.g. thinking_mode");input.value=actionName;input.addEventListener("input",()=>actionName=input.value);input.disabled=busy;actionRow.append(input,btn(t("Record"),()=>run(t("Recording action…"),async()=>{if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}$/.test(actionName))throw Error(t("Enter an action name"));if(tools.busy())throw Error(t("Tab is busy"));host.style.display="none";let steps;try{steps=await tools.record()}finally{host.style.display="block"}model=await send("workflow",{name:model.name,version:model.version,action:actionName,steps});note(t("Recorded ")+steps.length+t(" steps"))})));workflow.append(actionRow);
   const val=el("input");val.placeholder=t("Optional replay input");val.value=actionValue;val.addEventListener("input",()=>actionValue=val.value);val.disabled=busy;workflow.append(val);
   for(const [name,steps] of Object.entries(model.workflows||{})){const r=el("div","actionrow");r.append(el("span","",name+" · "+steps.length+t(" steps")),btn(t("Run"),()=>run(t("Replaying action…"),async()=>{if(tools.busy())throw Error(t("Tab is busy"));await tools.workflow({steps,value:actionValue});note(t("Action completed"))})));workflow.append(r)}view.append(workflow);
   const validation=el("div","section");validation.append(el("h3","",t("Validate & activate")),el("p","",t("Runs two real website messages and checks streamed output. Use a disposable conversation.")));
   const validate=btn(t("Run validation"),()=>{if(!confirm(t("Send two validation messages to this website?")))return;void run("Validating PING / PONG…",async()=>{validationRequest=true;try{model=await send("validate",{name:model.name,version:model.version})}finally{validationRequest=false}note(model.status==="ready"?t("Model ready for API calls"):t("Validation failed. Review results."),model.status!=="ready")})},"btn primary wide");validate.disabled=busy||required!==3;validation.append(validate);
-  for(const v of model.validation||[]){validation.append(el("div","valid "+(v.passed?"ok":"fail"),(v.passed?"✓ ":"× ")+v.expected+" · "+(v.error?error(v.error):(v.actual||t("No response")))))}view.append(validation);
+  for(const v of model.validation||[]){validation.append(el("div","valid "+(v.passed?"ok":"fail"),(v.passed?"✓ ":"× ")+v.expected+" · "+(v.error?error(v.error):(v.actual||t("No response")))+(Number.isFinite(v.duration_ms)?" · "+(v.duration_ms/1000).toLocaleString(WB_I18N.lang==="fa"?"fa-IR":"en-US",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+(WB_I18N.lang==="fa"?t("seconds short"):"s"):"")))}view.append(validation);
  }
  $("close").onclick=()=>{frameSend("close").catch(e=>note(e.message,true))};
  $("min").onclick=()=>{panel.classList.toggle("collapsed");$("min").textContent=panel.classList.contains("collapsed")?"+":"−"};

@@ -47,7 +47,9 @@
    let ambiguous=false,skipped=0,hidden=0,wrongRole=0,rawMatches=0;
    const inScope=g=>context==="any"||!g.phase||g.phase==="any"||g.phase===context;
    const eligible=groups.map((group,index)=>({group,index})).filter(x=>only===null||x.index===only);
-   const ordered=only!==null?eligible:eligible.filter(x=>inScope(x.group)).concat(diagnostic?eligible.filter(x=>!inScope(x.group)):[]);
+   const applicable=eligible.filter(x=>inScope(x.group));
+   // Preserve the saved order within a scope; a page-specific match takes precedence over a shared one.
+   const ordered=only!==null?eligible:applicable.sort((a,b)=>Number(b.group.phase===context&&context!=="any")-Number(a.group.phase===context&&context!=="any")).concat(diagnostic?eligible.filter(x=>!inScope(x.group)):[]);
    for(const {group,index} of ordered){
      if(!inScope(group)&&!diagnostic&&only===null){skipped++;continue}
      let candidates=group.selectors;
@@ -132,21 +134,32 @@
  }
  function phaseFor(args){
    let home;try{home=new URL(args.session?.home_url||location.origin)}catch{return 'any'}
-   if(location.pathname.replace(/\/$/,'')!==home.pathname.replace(/\/$/,''))return 'chat';
-   const old=context;context='any';let found=false;
-   try{found=!!resolve(args.elements?.response,true).matches.length}catch{}finally{context=old}
-   if(found)return 'chat';
-   // Some SPAs keep the same URL. Distinct, explicitly scoped composers provide additional state evidence.
+   const samePath=location.pathname.replace(/\/$/,'')===home.pathname.replace(/\/$/,'');
    const before=context;context='any';
    try{
+     // Existing saved assistant response is the strongest signal, even on an unchanged URL.
+     try{if(resolve(args.elements?.response,true).matches.length)return 'chat'}catch{}
+     // Author markers supplied by the site itself; no guess based on arbitrary text.
+     const markers='[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"],[data-message-author-role="user"],[data-author-role="user"],[data-role="user"]';
+     if([...document.querySelectorAll(markers)].some(e=>visible(e)&&!e.closest('[data-webbridge-ui]')))return 'chat';
      const evidence={home:0,chat:0};
      for(const loc of [args.elements?.input,args.elements?.send]){
        if(!loc)continue;
-       [loc,...(loc.hints||[])].forEach((g,i)=>{if(g.phase==='home'||g.phase==='chat'){try{resolve(loc,false,i);evidence[g.phase]++}catch{}}});
+       [loc,...(loc.hints||[])].forEach((g,i)=>{
+         if(g.phase==='home'||g.phase==='chat'){try{resolve(loc,false,i);evidence[g.phase]++}catch{}}
+       });
      }
      if(evidence.chat>0&&evidence.home===0)return 'chat';
+     if(evidence.home>0&&evidence.chat===0&&samePath)return 'home';
+     // No DOM evidence: the configured empty-conversation URL is the final hint.
+     return samePath?'home':'chat';
    }finally{context=before}
-   return 'home';
+ }
+ function autoCaptureScope(loc,args,observed){
+   if(loc.role==="response")return 'chat';
+   // Stable shared composer anchors can work in both views; scoped alternatives still win.
+   if(["input","send"].includes(loc.role)&&loc.selectors.some(s=>/^[a-z][a-z0-9-]*\[(?:data-testid|data-test)=/i.test(s)))return 'any';
+   return observed;
  }
  function snapshot(args){
    context=phaseFor(args);
@@ -289,10 +302,16 @@
      if(cancel){reply({error:"Tab is busy"});return}
      let work;
      try{
-       if(m.operation==="local_capture")work=capture(m.data.role);
+       if(m.operation==="local_capture"){
+         const observed=phaseFor(m.data);
+         work=capture(m.data.role).then(loc=>({...loc,phase:m.data.captureScope==="auto"?autoCaptureScope(loc,m.data,observed):m.data.captureScope||"any"}));
+       }
        else if(m.operation==="local_test")work=Promise.resolve(testLocator(m.data.locator,m.data.index,m.data.highlight));
        else if(m.operation==="local_phase")work=Promise.resolve(phaseFor(m.data));
-       else if(m.operation==="local_record")work=record();
+       else if(m.operation==="local_record"){
+         const observed=phaseFor(m.data);
+         work=record().then(steps=>steps.map(step=>({...step,target:{...step.target,phase:m.data.captureScope==="auto"?observed:m.data.captureScope||"any"}})));
+       }
        else if(m.operation==="local_workflow")work=workflow(m.data);
        else throw Error("Unsupported Studio operation");
        Promise.resolve(work).then(result=>reply({result}),e=>reply({error:e.message}));

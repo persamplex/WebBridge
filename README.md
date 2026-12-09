@@ -18,7 +18,7 @@ docker run -d --name webbridge --restart unless-stopped --env-file server.env -p
 
 Serve the container behind an HTTPS reverse proxy that strips the /webbridge prefix, passes the HTTPS scheme and supports WebSocket upgrades and unbuffered SSE. See deploy/nginx.example.conf. The image is configured for a /webbridge deployment. In local development, the original FastAPI/Vite workflow can be used without the prefix; set WEBBRIDGE_ALLOW_LOCAL_WS=true for loopback only.
 
-## Browser setup (v0.5.2)
+## Browser setup (v0.5.3)
 
 1. Open the dashboard and sign in with the fixed administrator password. Create a Browser client and copy its connection URL and one-time key.
 2. Download and extract the extension ZIP; enable Developer mode on chrome://extensions and Load unpacked. Reload the existing unpacked extension on upgrades to preserve its settings.
@@ -72,3 +72,11 @@ The Websites view groups registered models by website origin. Administrators may
 ### Locator diagnostics and Persian typography (v0.5.2)
 
 Test distinguishes an element that is absent, hidden, of the wrong role, or present outside its configured page scope. If it is found outside the saved scope, Studio highlights it and offers Use on all pages; individual locator scopes can also be edited without recapturing. Execution continues to respect saved scope until explicitly changed. Changing scope invalidates prior validation. Input locators can reuse an exact captured data-testid, data-test, aria-label or name when an editor changes HTML tag, provided the target is uniquely matched and a compatible editable control. Other roles keep existing type checks. CSS selectors remain available in collapsible technical details. Persian uses locally bundled Vazirmatn (SIL Open Font License, included with assets), with RTL layout and Persian counts.
+
+### Playground and automatic capture scope (v0.5.3)
+
+The authenticated dashboard Playground sends text messages to ready models over the same execution and SSE streaming path as the public API, using the existing administrator session. It does not create an API credential. Model selection, conversation strategy (configured, new, or private), streaming text, first response time, total time, chunk count and cancellation are available. Clearing the view does not erase the target website conversation. Cancelling the HTTP stream cancels the bridge operation; the website itself may still generate.
+
+Studio defaults to automatic capture scope. The content agent checks saved response mappings, visible message-author markers and known composer mappings before falling back to the configured Home URL. Stable input/send data-testid or data-test anchors can be shared across views, with page-specific alternatives preferred. The user can override scope; existing configurations are preserved. Page state is rechecked even when the URL stays unchanged. Unusual websites with no identifiable state markers may still require manual scope.
+
+Validation alone uses the exact PING/PONG expected output and a short 1.5-second stability window when no stop/completion mapping exists and strict completion is disabled. Normal API and Playground requests keep the configured quiet period. Explicit generation signals are preferred. This accelerated probe is a heuristic, not a guarantee of normal response completion. Validation reports first-text latency and total time.

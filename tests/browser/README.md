@@ -7,3 +7,5 @@ Coverage: capture cancellation after SPA route changes, home/chat hints, rejecti
 Run localization_smoke.py with the same environment variables and isolated test browser to cover Persian login/RTL, language persistence, model creation and capture, language switching, website grouping and individual model, API key and client deletion. It creates and removes only its own temporary records.
 
 Run scope_font_smoke.py for cross-scope diagnostics, explicit scope repair, stable editor attribute fallback after an HTML tag change, hidden elements, local Persian font loading, and localization regression checks.
+
+Run playground_smoke.py with the same test environment to verify automatic same-URL page detection, shared composer mapping, accelerated exact validation without a Stop control, ordinary SSE quiet-time behavior, cancellation, and Persian RTL.

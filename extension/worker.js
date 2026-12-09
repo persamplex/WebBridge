@@ -391,7 +391,12 @@ async function runChat(job,args,reply){
    const stopping=!!snap.stop;sawStop=sawStop||stopping;
    const complete=!!snap.complete&&(snap.doc!==baseline.doc||snap.complete!==baseline.complete||sawStop&&!stopping);
    const quiet=Math.max(3000,Math.min(20000,(args.session?.quiet_seconds||6)*1000));
-   if(last&&!stopping&&(complete||sawStop||!args.session?.strict_completion)&&Date.now()-changed> (complete||sawStop?1400:quiet))return last;
+   // Only the server-generated validation probe knows the exact expected answer.
+   // Do not shorten normal chats or override strict completion/active generation.
+   const exactProbe=/^(PING-731|PONG-842)$/.test(args.validation_expected||"")&&last.trim()===args.validation_expected;
+   const explicitDone=(complete||sawStop)&&!stopping;
+   const waitMs=explicitDone?1400:exactProbe&&!args.session?.strict_completion&&!args.elements.stop&&!args.elements.completion?1500:quiet;
+   if(last&&!stopping&&(explicitDone||!args.session?.strict_completion)&&Date.now()-changed>waitMs)return last;
    if(!last&&Date.now()-started>55000)throw Error("No new assistant response detected. Recapture the response container in In-chat view.");
    await pause(250);
  }

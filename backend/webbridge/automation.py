@@ -536,6 +536,13 @@ class Bridge:
 
         @app.post("/v1/chat/completions")
         async def chat(payload:ChatInput,request:Request,scope=Depends(self.api_access)):
+            return await execute_chat(payload,request,scope)
+
+        @app.post("/api/playground/chat",dependencies=auth)
+        async def playground_chat(payload:ChatInput,request:Request):
+            return await execute_chat(payload,request,[])
+
+        async def execute_chat(payload:ChatInput,request:Request,scope):
             if scope and payload.model not in scope:raise HTTPException(403,"API key cannot access this model")
             m=await self.get(payload.model)
             if m["status"]!="ready":
