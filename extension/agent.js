@@ -34,44 +34,67 @@
  }
  function roleMatch(e,role){
    if(!visible(e)||e.closest('[data-webbridge-ui]'))return false;
-   if(role==="input")return e.matches('textarea,input[type=text],input:not([type]),input[type=search]')||e.isContentEditable;
+   if(role==="input")return e.matches('textarea,input[type=text],input:not([type]),input[type=search]')||(e.isContentEditable&&!e.parentElement?.isContentEditable);
    if(["send","stop","new_chat","private_chat"].includes(role))return e.matches('button,[role=button],a,input[type=button],input[type=submit]')||!!e.closest('button,[role=button],a,input[type=button],input[type=submit]');
    if(role==="response")return !e.closest(control)&&!e.matches('html,body,main,nav,header,footer,[role=log]')&&!e.closest('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('textarea,[contenteditable=true],input[type=text]')&&!!(e.innerText||e.textContent||"").trim();
    return true;
  }
- function resolve(loc,multiple=false,only=null){
+ // A scope is an execution constraint, not proof that the element is absent.
+ // Diagnostics may inspect other scopes; execution never silently changes them.
+ function resolve(loc,multiple=false,only=null,diagnostic=false){
    if(!loc?.selectors)throw Error('Missing locator');
    const groups=[loc,...(loc.hints||[])];
-   let ambiguous=false;
-   for(let i=0;i<groups.length;i++){
-     if(only!==null&&i!==only)continue;
-     const group=groups[i];
-     if(only===null&&context!=="any"&&group.phase&&group.phase!=="any"&&group.phase!==context)continue;
+   let ambiguous=false,skipped=0,hidden=0,wrongRole=0,rawMatches=0;
+   const inScope=g=>context==="any"||!g.phase||g.phase==="any"||g.phase===context;
+   const eligible=groups.map((group,index)=>({group,index})).filter(x=>only===null||x.index===only);
+   const ordered=only!==null?eligible:eligible.filter(x=>inScope(x.group)).concat(diagnostic?eligible.filter(x=>!inScope(x.group)):[]);
+   for(const {group,index} of ordered){
+     if(!inScope(group)&&!diagnostic&&only===null){skipped++;continue}
      let candidates=group.selectors;
      const semantic=candidates.filter(s=>!s.startsWith('body > '));
      if(semantic.length)candidates=semantic;
-     for(const selector of candidates){
-       let matches;
-       try{matches=[...document.querySelectorAll(selector)].filter(e=>roleMatch(e,loc.role)&&(!group.tag||e.localName===group.tag)&&(!group.expected_text||(e.innerText||e.textContent||"").trim().replace(/\s+/g," ")===group.expected_text))}catch{continue}
-       if(multiple&&matches.length)return {matches,selector,index:i};
-       if(matches.length===1)return {matches,selector,index:i};
+     // Exact stable attributes can survive a div-to-textarea editor change.
+     // Do not relax generic role, placeholder, class, positional or action selectors.
+     const entries=candidates.map(selector=>({selector,relaxed:false}));
+     if(loc.role==="input"){
+       for(const selector of semantic){
+         const m=selector.match(/^[a-z][a-z0-9-]*(\[(?:data-testid|data-test|aria-label|name)="(?:[^"\\]|\\.)+"\])$/i);
+         if(m)entries.push({selector:m[1],relaxed:true});
+       }
+     }
+     for(const {selector,relaxed} of entries){
+       let raw,matches;
+       try{
+         raw=[...document.querySelectorAll(selector)];rawMatches+=raw.length;
+         matches=raw.filter(e=>{
+           if(!visible(e)){hidden++;return false}
+           if(!roleMatch(e,loc.role)||(!relaxed&&group.tag&&e.localName!==group.tag)){wrongRole++;return false}
+           return !group.expected_text||(e.innerText||e.textContent||"").trim().replace(/\s+/g," ")===group.expected_text;
+         })
+       }catch{continue}
+       if((multiple&&matches.length)||matches.length===1)return {matches,selector,index,phase:group.phase||"any",currentPhase:context,scopeMismatch:!inScope(group),relaxed};
        if(matches.length>1)ambiguous=true;
      }
    }
-   throw Error(ambiguous?'Ambiguous locator; capture a more specific element':'Element not found; add a hint or recapture');
+   if(only===null&&!diagnostic&&eligible.every(x=>!inScope(x.group)))throw Error('Locator is mapped to a different page; capture or enable it for this page');
+   if(ambiguous)throw Error('Ambiguous locator; capture a more specific element');
+   if(diagnostic&&hidden&&!wrongRole)throw Error('Element exists but is hidden on this page');
+   if(diagnostic&&wrongRole)throw Error('Selector exists but does not match the required element type');
+   throw Error('Element not found; add a hint or recapture');
  }
  function find(loc,multiple=false){const r=resolve(loc,multiple);return multiple?r.matches:r.matches[0]}
  function testLocator(loc,only=null,highlight=true){
-   const result=resolve(loc,loc.role==="response",only);
-   const target=result.matches.at(-1);
-   if(!highlight)return {index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,preview:loc.role==="response"?responseText(target).slice(0,200):"",disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true"};
+   const result=resolve(loc,loc.role==="response",only,true),target=result.matches.at(-1);
+   const info={index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,preview:loc.role==="response"?responseText(target).slice(0,200):"",disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true",phase:result.phase,currentPhase:result.currentPhase,scopeMismatch:result.scopeMismatch,relaxed:result.relaxed};
+   if(!highlight)return info;
    target.scrollIntoView({block:"nearest",behavior:"smooth"});
+   document.querySelectorAll('[data-webbridge-ui="highlight"]').forEach(x=>x.remove());
    const box=document.createElement("div");box.dataset.webbridgeUi="highlight";
-   box.style.cssText="position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #65e4c6;border-radius:6px;box-shadow:0 0 0 5px #65e4c633,0 0 25px #65e4c688;transition:opacity .25s";
+   box.style.cssText="all:initial;position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #65e4c6;border-radius:6px;box-shadow:0 0 0 5px #65e4c633,0 0 25px #65e4c688;transition:opacity .25s";
    document.documentElement.append(box);
    const refresh=()=>{const r=target.getBoundingClientRect();Object.assign(box.style,{left:r.left+"px",top:r.top+"px",width:r.width+"px",height:r.height+"px"})};
    refresh();const timer=setInterval(refresh,50);setTimeout(()=>{clearInterval(timer);box.style.opacity="0";setTimeout(()=>box.remove(),250)},1600);
-   return {index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,preview:loc.role==="response"?responseText(target).slice(0,200):"",disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true"};
+   return info;
  }
  function capture(role){
    return new Promise((resolve,reject)=>{

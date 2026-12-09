@@ -18,7 +18,7 @@ docker run -d --name webbridge --restart unless-stopped --env-file server.env -p
 
 Serve the container behind an HTTPS reverse proxy that strips the /webbridge prefix, passes the HTTPS scheme and supports WebSocket upgrades and unbuffered SSE. See deploy/nginx.example.conf. The image is configured for a /webbridge deployment. In local development, the original FastAPI/Vite workflow can be used without the prefix; set WEBBRIDGE_ALLOW_LOCAL_WS=true for loopback only.
 
-## Browser setup (v0.5.1)
+## Browser setup (v0.5.2)
 
 1. Open the dashboard and sign in with the fixed administrator password. Create a Browser client and copy its connection URL and one-time key.
 2. Download and extract the extension ZIP; enable Developer mode on chrome://extensions and Load unpacked. Reload the existing unpacked extension on upgrades to preserve its settings.
@@ -67,3 +67,8 @@ OpenAI-compatible text responses and SSE are supported. Multiple text messages a
 Use the language switch in the web dashboard, extension popup or Studio to select English or Persian. Persian uses RTL layout. Dashboard language is stored locally in the browser; popup and Studio share the extension language preference. Technical identifiers, URLs, credentials, selectors and website response content are not translated. Unrecognized diagnostic messages may remain in English.
 
 The Websites view groups registered models by website origin. Administrators may delete individual models or confirm deletion of all listed models for an origin. This removes WebBridge configuration, not the original website account or chat history. Model deletion attempts to close its managed tab when the client is online and revokes API keys explicitly scoped to that model (including multi-model keys containing it). Unrestricted keys remain unrestricted. A client with dependent models must have those models moved or deleted before it can be deleted. API keys can be permanently deleted independently of revocation. Captured mappings and recorded actions can be removed from model details; this returns the model to draft. Execution logs can be cleared when no execution is active. Creation and capture remain in Studio. Busy models cannot be deleted until execution is finished or cancelled.
+
+
+### Locator diagnostics and Persian typography (v0.5.2)
+
+Test distinguishes an element that is absent, hidden, of the wrong role, or present outside its configured page scope. If it is found outside the saved scope, Studio highlights it and offers Use on all pages; individual locator scopes can also be edited without recapturing. Execution continues to respect saved scope until explicitly changed. Changing scope invalidates prior validation. Input locators can reuse an exact captured data-testid, data-test, aria-label or name when an editor changes HTML tag, provided the target is uniquely matched and a compatible editable control. Other roles keep existing type checks. CSS selectors remain available in collapsible technical details. Persian uses locally bundled Vazirmatn (SIL Open Font License, included with assets), with RTL layout and Persian counts.

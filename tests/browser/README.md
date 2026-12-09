@@ -5,3 +5,5 @@ Run navigation_smoke.py against a dedicated test server and isolated full Chromi
 Coverage: capture cancellation after SPA route changes, home/chat hints, rejecting controls for response, text preview, home reset, full document navigation during validation, dynamic/remounted messages, private control and indicator, new chat button and cancellation.
 
 Run localization_smoke.py with the same environment variables and isolated test browser to cover Persian login/RTL, language persistence, model creation and capture, language switching, website grouping and individual model, API key and client deletion. It creates and removes only its own temporary records.
+
+Run scope_font_smoke.py for cross-scope diagnostics, explicit scope repair, stable editor attribute fallback after an HTML tag change, hidden elements, local Persian font loading, and localization regression checks.
