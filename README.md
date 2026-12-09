@@ -175,3 +175,7 @@ Explicit pre-click failures no longer receive the two-minute uncertain-submissio
 ### Composer replacement (v0.6.6)
 
 Before pasting, the agent explicitly clears existing composer content using native editing for rich editors and the native value setter for text fields. A nonempty composer must pass two consecutive empty-state checks before the new message is inserted. If clearing fails, no new message is pasted or submitted. The final logical-text check and failed-request TTL safeguards remain enabled.
+
+### Direct text insertion (v0.6.7)
+
+The agent no longer dispatches clipboard or paste events to insert API prompts. Rich editors receive native insertText, with a beforeinput fallback only when the editor remains empty; ordinary text fields use their native value setter. Existing composer drafts are cleared first. The exact logical-text check and failed-request TTL safeguards remain enabled. This avoids paste handlers that turn large messages into attachments, but native insertion of very large multiline documents can be slow. Existing attachments created by older clients must be removed manually or the old tab closed; arbitrary attachment removal is not automated.

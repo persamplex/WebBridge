@@ -479,7 +479,7 @@
  }
  async function waitForEmpty(args,original){
    // Controlled editors may replace the editable root or restore their state.
-   // Require two consecutive empty reads before allowing a new paste.
+   // Require two consecutive empty reads before allowing a new insertion.
    let streak=0;
    for(let i=0;i<8;i++){
      let current;try{current=find(args.elements.input)}catch{}
@@ -520,25 +520,23 @@
  }
  async function writeComposer(input,prompt){
    if(!input.isContentEditable){setNativeValue(input,prompt);return}
-   selectComposer(input);
-   // ProseMirror/Tiptap and other rich editors need an editor transaction,
-   // rather than an assignment to textContent that can be discarded on render.
-   const before=composerValues(input)[0];
-   let handled=false;
-   try{
-     const data=new DataTransfer();data.setData("text/plain",prompt);
-     handled=!input.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true,composed:true}));
-   }catch{}
-   if(handled){await sleep(60);return}
-   if(composerMatches(input,prompt))return;
-   if(composerValues(input)[0]!==before)return;
+   // Insert through the browser's native text editing operation. Never emit a
+   // clipboard/paste event: some websites convert large pasted text into files.
    selectComposer(input);
    let inserted=false;
    try{inserted=document.execCommand("insertText",false,prompt)}catch{}
-   if(inserted){await sleep(40);return}
-   // A plain contenteditable may not implement native editing commands.
-   // Never mutate a rich editor's DOM as a fallback.
-   if(richEditor(input))throw Error("Rich editor did not accept paste; message not sent");
+   await sleep(60);
+   if(composerMatches(input,prompt)||inserted||!emptyComposer(input))return;
+   // Some editors implement their own beforeinput transaction. Only try it
+   // when the first operation did not insert anything.
+   selectComposer(input);
+   let handled=false;
+   try{handled=!input.dispatchEvent(new InputEvent("beforeinput",{bubbles:true,cancelable:true,composed:true,inputType:"insertText",data:prompt}))}catch{}
+   if(handled){await sleep(60);return}
+   if(composerMatches(input,prompt)||!emptyComposer(input))return;
+   // Plain editable fields may use direct insertion. Rich editors must commit
+   // through their own document state rather than a detached DOM mutation.
+   if(richEditor(input))throw Error("Rich editor did not accept direct text insertion; message not sent");
    input.textContent=prompt;
    input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:prompt}));
  }
@@ -552,7 +550,7 @@
    await writeComposer(cleared,args.prompt);
    // Wait briefly for the editor framework to commit the transaction.
    // Do not click Send if the actual message differs, even after normalizing line breaks.
-   let current=input;
+   let current=cleared;
    for(let i=0;i<8;i++){
      try{current=find(args.elements.input);if(composerMatches(current,args.prompt))break}catch{}
      await sleep(50);
@@ -604,9 +602,10 @@
    const emit=()=>{const t=read();if(t&&t!==last){last=t;changed=Date.now();chrome.runtime.sendMessage({type:'agent_delta',id,text:t}).catch(()=>{})}};
    try{
      observer=new MutationObserver(()=>{signal=true});observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['disabled','aria-busy','hidden']});
-     input.focus();
-     if(input.isContentEditable){input.textContent=args.prompt;input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:args.prompt}))}
-     else{const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(input,args.prompt);input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}))}
+     const cleared=await clearComposer(args,input);
+     await writeComposer(cleared,args.prompt);
+     const current=find(elements.input);
+     if(!composerMatches(current,args.prompt))throw Error(composerMismatch(current,args.prompt));
      for(let i=0;i<30&&send.disabled;i++)await sleep(100);
      if(aborted)throw Error('Cancelled before submission');
      if(send.disabled||send.getAttribute('aria-disabled')==='true')throw Error('Send button disabled');
