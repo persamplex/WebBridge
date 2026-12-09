@@ -436,7 +436,7 @@
      if(node.matches("br"))return node.matches(".ProseMirror-trailingBreak")?"":"\n";
      if(node.matches("[contenteditable=false]"))return node.textContent||"";
      // An empty paragraph's sole BR is an editor placeholder, not content.
-     if(node.childNodes.length===1&&node.firstChild?.nodeName==="BR"&&block(node))return "";
+     if(node.childNodes.length===1&&node.firstChild?.nodeName==="BR"&&(node===input||block(node)))return "";
      let out="",priorBlock=false,seen=false;
      for(const child of node.childNodes){
        if(child.nodeType!==1&&child.nodeType!==3)continue;
@@ -466,14 +466,60 @@
    const selection=window.getSelection(),range=document.createRange();
    range.selectNodeContents(input);selection.removeAllRanges();selection.addRange(range);
  }
- async function writeComposer(input,prompt){
-   if(!input.isContentEditable){
-     input.focus();
-     const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
-     Object.getOwnPropertyDescriptor(proto,"value").set.call(input,prompt);
-     input.dispatchEvent(new Event("input",{bubbles:true}));input.dispatchEvent(new Event("change",{bubbles:true}));
-     return;
+ const richEditor=e=>e.matches(".ProseMirror,.tiptap,[data-lexical-editor=true],[data-slate-editor=true]");
+ function setNativeValue(input,value){
+   input.focus();
+   const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+   Object.getOwnPropertyDescriptor(proto,"value").set.call(input,value);
+   input.dispatchEvent(new Event("input",{bubbles:true}));
+   input.dispatchEvent(new Event("change",{bubbles:true}));
+ }
+ function emptyComposer(input){
+   return composerMatches(input,"")&&!input.querySelector('[contenteditable=false],img,video,audio,iframe');
+ }
+ async function waitForEmpty(args,original){
+   // Controlled editors may replace the editable root or restore their state.
+   // Require two consecutive empty reads before allowing a new paste.
+   let streak=0;
+   for(let i=0;i<8;i++){
+     let current;try{current=find(args.elements.input)}catch{}
+     if(current&&emptyComposer(current)){
+       if(++streak>=2)return current;
+     }else streak=0;
+     await sleep(40);
    }
+   return null;
+ }
+ async function clearComposer(args,input){
+   if(emptyComposer(input))return input;
+   if(!input.isContentEditable){
+     setNativeValue(input,"");
+     const current=await waitForEmpty(args,input);
+     if(current)return current;
+     throw Error("Could not clear previous composer text; message not sent");
+   }
+   // Explicit deletion is essential: some paste handlers ignore the DOM selection
+   // and append to the editor's existing document.
+   selectComposer(input);
+   try{document.execCommand("delete",false,null)}catch{}
+   let current=await waitForEmpty(args,input);
+   if(current)return current;
+   input=find(args.elements.input);
+   selectComposer(input);
+   try{input.dispatchEvent(new InputEvent("beforeinput",{bubbles:true,cancelable:true,composed:true,inputType:"deleteContentBackward"}))}catch{}
+   current=await waitForEmpty(args,input);
+   if(current)return current;
+   input=find(args.elements.input);
+   if(!richEditor(input)){
+     input.textContent="";
+     input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"deleteContentBackward"}));
+     current=await waitForEmpty(args,input);
+     if(current)return current;
+   }
+   throw Error("Could not clear previous composer text; message not sent");
+ }
+ async function writeComposer(input,prompt){
+   if(!input.isContentEditable){setNativeValue(input,prompt);return}
    selectComposer(input);
    // ProseMirror/Tiptap and other rich editors need an editor transaction,
    // rather than an assignment to textContent that can be discarded on render.
@@ -492,7 +538,7 @@
    if(inserted){await sleep(40);return}
    // A plain contenteditable may not implement native editing commands.
    // Never mutate a rich editor's DOM as a fallback.
-   if(input.matches(".ProseMirror,.tiptap,[data-lexical-editor=true],[data-slate-editor=true]"))throw Error("Rich editor did not accept paste; message not sent");
+   if(richEditor(input))throw Error("Rich editor did not accept paste; message not sent");
    input.textContent=prompt;
    input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:prompt}));
  }
@@ -502,7 +548,8 @@
    if(baseline.stop||baseline.thinking)throw Error('Website is still generating. Wait or stop it before sending another message.');
    if(input.disabled||input.readOnly)throw Error('Input unavailable');
    const pasteStart=performance.now();
-   await writeComposer(input,args.prompt);
+   const cleared=await clearComposer(args,input);
+   await writeComposer(cleared,args.prompt);
    // Wait briefly for the editor framework to commit the transaction.
    // Do not click Send if the actual message differs, even after normalizing line breaks.
    let current=input;
