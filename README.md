@@ -18,14 +18,16 @@ docker run -d --name webbridge --restart unless-stopped --env-file server.env -p
 
 Serve the container behind an HTTPS reverse proxy that strips the /webbridge prefix, passes the HTTPS scheme and supports WebSocket upgrades and unbuffered SSE. See deploy/nginx.example.conf. The image is configured for a /webbridge deployment. In local development, the original FastAPI/Vite workflow can be used without the prefix; set WEBBRIDGE_ALLOW_LOCAL_WS=true for loopback only.
 
-## Browser setup
+## Browser setup (v0.4)
 
-1. Open the dashboard and sign in with the fixed administrator password. The 30-day HttpOnly session cookie persists across reloads.
-2. Download the extension ZIP from the dashboard. Extract it, enable Developer mode on chrome://extensions, then Load unpacked. This is not a signed Chrome Web Store package.
-3. Create a Browser client. Copy its connection URL and one-time connection key; the key remains valid until explicit rotation/revocation. The popup retains address and key, including unsent edits.
-4. Create a Web model, select the connected client and website, and log in manually in the opened tab. In the popup, grant access only to that website. Capture the input, send button and a repeated assistant-response element; optional stop/completion/new-chat elements are supported.
-5. Record site-specific actions (model selector, thinking settings, etc.) using the recorder. Replay and validate the model with the two test prompts. Only validated models are listed for API callers.
-6. Generate a scoped API key under API keys. Use the displayed base URL plus /chat/completions.
+1. Open the dashboard and sign in with the fixed administrator password. Create a Browser client and copy its connection URL and one-time key.
+2. Download and extract the extension ZIP; enable Developer mode on chrome://extensions and Load unpacked. Reload the existing unpacked extension on upgrades to preserve its settings.
+3. Enter the server address and key in the compact extension popup. The displayed WS RTT is the measured application-layer ping/pong round trip; connection settings are collapsible.
+4. Visit the target website, log in manually, then open the extension and choose Allow & open studio. Alternatively, choose another website by URL in the popup. Permission is scoped to the selected origin.
+5. The floating, draggable Model Studio appears on the website. Create a model using the current tab, attach an existing model, or import a .webmodel file. Capture the input, send and response elements directly on that page.
+6. Test each element; the located element is highlighted. Capture additional Hint groups as alternatives, test each independently, promote/reorder/remove them. Runtime tries primary selectors followed by ordered hints; positional selectors are only used when a capture has no semantic selector. Ambiguous interactive targets are rejected.
+7. Record and replay site-specific actions, then run two-message validation in Studio. Ready status is saved on the server. Use the web dashboard only for administration, model summaries, tab management, export and API keys.
+8. Generate a scoped API key under API keys. Use the displayed base URL plus /chat/completions.
 
 ```sh
 curl -N https://YOUR_HOST/webbridge/v1/chat/completions \
@@ -42,9 +44,9 @@ OpenAI-compatible text responses and SSE are supported. Multiple text messages a
 - Public WebSockets require WSS and an allowed extension ID. Each website permission is explicitly granted in Chrome.
 - Only allowlisted browser commands and saved locator operations are executed; no arbitrary remote JavaScript. No password values are recorded. API keys are scoped to one or all models and rate limited.
 - The extension maintains distinct managed tabs and serialized requests per model. Chrome tabs share cookies within the same Chrome profile. Use separate Chrome profiles/extensions for isolated accounts. After browser restart, reopen and revalidate the model.
-- Selector fallbacks and manual recapture provide repair; no automatic AI repair. Streaming completion can be configured by stop/completion element or a text-stability heuristic. OpenAI SSE cannot retract emitted text; corrections result in an explicit stream error.
+- User-captured ordered hints, selector fallbacks and manual recapture provide repair; no automatic AI repair. Streaming completion can be configured by stop/completion element or a text-stability heuristic. OpenAI SSE cannot retract emitted text; corrections result in an explicit stream error.
 - This is a working beta, not production certification. SQLite is the deployed default, PostgreSQL is supported by SQLAlchemy/migrations but this release's full integration suite was exercised on SQLite. Single backend process only; Redis/distributed coordination, durable idempotency, multi-user RBAC, configurable analytics/log retention, full workflow version history, and comprehensive website compatibility remain future work.
 
 ## Tests
 
-`cd backend && pip install -e '.[test]' && alembic upgrade head && pytest`. Dashboard: `cd dashboard && npm install && npm run build`. Extension: run node --check on worker.js, popup.js, agent.js. A real Chromium fixture was exercised for login, popup persistence, WSS, tab creation, visual capture, two-prompt validation, workflow recording/replay, functional health, scoped API, SSE, export and revocation. The fixture used a pregranted localhost origin; website permission prompt and third-party production sites require manual verification.
+`cd backend && pip install -e '.[test]' && alembic upgrade head && pytest`. Dashboard: `cd dashboard && npm install && npm run build`. Extension: run node --check on worker.js, popup.js, agent.js. A real Chromium fixture was exercised for login, popup persistence, WSS, tab creation, visual capture, two-prompt validation, workflow recording/replay, functional health, scoped API, SSE, export and revocation. The v0.4 Studio test additionally covered extension-based creation, on-page capture, primary failure, a captured alternate locator, validation through the alternate, real WSS RTT, and an API request through the alternate. The fixture used a pregranted localhost origin; website permission prompt and third-party production sites require manual verification.

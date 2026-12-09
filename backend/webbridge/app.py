@@ -104,6 +104,8 @@ def create_app(settings: Settings | None = None):
 
     from .automation import Bridge
     bridge = Bridge(app, sessions, registry, admin)
+    from .studio import Studio
+    studio=Studio(bridge)
 
     @app.websocket("/ws/browser")
     async def browser_socket(ws: WebSocket):
@@ -139,6 +141,14 @@ def create_app(settings: Settings | None = None):
                 raw = await asyncio.wait_for(ws.receive_json(), 45)
                 if isinstance(raw,dict) and raw.get("type") in {"rpc_result","rpc_delta","rpc_error"}:
                     bridge.receive(client_id, connection, raw)
+                    continue
+                if isinstance(raw,dict) and raw.get("type")=="studio_request":
+                    studio.schedule(client_id,connection,raw)
+                    continue
+                if isinstance(raw,dict) and raw.get("type")=="ping":
+                    nonce=raw.get("nonce")
+                    if isinstance(nonce,str) and len(nonce)<=80:
+                        await ws.send_json({"type":"pong","nonce":nonce})
                     continue
                 msg = Heartbeat.model_validate(raw)
                 connection.last_heartbeat = utcnow()

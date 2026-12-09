@@ -48,3 +48,42 @@ def test_import_rejects_bad_workflow(client):
     admin={"Authorization":"Bearer "+TOKEN}
     r=client.post("/api/models/import",headers=admin,json={"name":"imported","url":"https://example.com","client_id":"test","elements":{},"workflows":{"bad":[{"operation":"eval","target":{"selectors":["#x"],"tag":"div","role":"action"}}]}})
     assert r.status_code==422
+
+def test_browser_studio_ownership_hints_and_ping(tmp_path):
+    url=f"sqlite+aiosqlite:///{tmp_path/'studio.db'}"
+    async def setup():
+        engine=create_async_engine(url)
+        async with engine.begin() as conn:await conn.run_sync(Base.metadata.create_all)
+        await engine.dispose()
+    asyncio.run(setup())
+    origin={"origin":"chrome-extension://test"}
+    with TestClient(create_app(Settings(url,TOKEN,extension_origins=(origin["origin"],))),base_url="https://testserver") as c:
+        admin={"Authorization":"Bearer "+TOKEN}
+        one=c.post("/api/clients",headers=admin,json={"name":"One"}).json()
+        two=c.post("/api/clients",headers=admin,json={"name":"Two"}).json()
+        with c.websocket_connect("wss://testserver/ws/browser",headers=origin) as ws:
+            ws.send_json({"type":"auth","key":one["key"]})
+            assert ws.receive_json()["type"]=="auth_ok"
+            ws.send_json({"type":"ping","nonce":"ping-test"})
+            assert ws.receive_json()=={"type":"pong","nonce":"ping-test"}
+            def studio(op,data):
+                ws.send_json({"type":"studio_request","id":op,"operation":op,"data":data})
+                result=ws.receive_json()
+                assert result["type"]=="studio_result"
+                return result
+            m=studio("create",{"name":"new-model","url":"https://example.com/","tab_id":4})["result"]
+            locator={"role":"input","tag":"textarea","selectors":["#primary"],"hints":[{"tag":"textarea","selectors":["#alternate"]}]}
+            data={"name":m["name"],"version":m["version"],"role":"input","locator":locator}
+            saved=studio("element",data)["result"]
+            assert saved["elements"]["input"]["hints"][0]["selectors"]==["#alternate"]
+            assert saved["version"]==m["version"]+1
+            assert "changed" in studio("element",data)["error"]
+            exported=c.get("/api/models/new-model/export",headers=admin).json()
+            assert exported["elements"]["input"]["hints"]==locator["hints"]
+        with c.websocket_connect("wss://testserver/ws/browser",headers=origin) as ws2:
+            ws2.send_json({"type":"auth","key":two["key"]})
+            assert ws2.receive_json()["type"]=="auth_ok"
+            ws2.send_json({"type":"studio_request","id":"list","operation":"list","data":{}})
+            assert ws2.receive_json()["result"]==[]
+            ws2.send_json({"type":"studio_request","id":"bind","operation":"bind","data":{"name":"new-model","tab_id":6}})
+            assert "another browser" in ws2.receive_json()["error"]

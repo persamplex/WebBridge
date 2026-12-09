@@ -15,34 +15,64 @@
    }
    const classes=[...e.classList].filter(x=>x.length<80&&!/^(active|selected|hover|focus)/.test(x)).slice(0,3);
    if(classes.length) out.push(e.localName+classes.map(c=>'.'+esc(c)).join(''));
+   if(role==='response'&&classes.length){const cls=e.localName+classes.map(c=>'.'+esc(c)).join('');out.unshift(cls);}
    let path=[],p=e;
    while(p&&p!==document.body){let tag=p.localName;let n=1,q=p;while(q.previousElementSibling){q=q.previousElementSibling;if(q.localName===tag)n++}path.unshift(tag+':nth-of-type('+n+')');p=p.parentElement}
    out.push('body > '+path.join(' > '));
    return {selectors:[...new Set(out)].filter(s=>{try{return [...document.querySelectorAll(s)].includes(e)}catch{return false}}),tag:e.localName,role};
  }
- function find(loc, multiple=false){
-   if(!loc?.selectors) throw Error('Missing locator');
+ function roleMatch(e,role){
+   if(!visible(e)||e.closest('[data-webbridge-ui]'))return false;
+   if(role==="input")return e.matches('textarea,input[type=text],input:not([type]),input[type=search]')||e.isContentEditable;
+   if(["send","stop","new_chat"].includes(role))return e.matches('button,[role=button],a,input[type=button],input[type=submit]')||!!e.closest('button,[role=button],a,input[type=button],input[type=submit]');
+   return true;
+ }
+ function resolve(loc,multiple=false,only=null){
+   if(!loc?.selectors)throw Error('Missing locator');
+   const groups=[loc,...(loc.hints||[])];
    let ambiguous=false;
-   for(const s of loc.selectors){
-     let matches;
-     try{matches=[...document.querySelectorAll(s)].filter(visible)}catch{continue}
-     if(multiple&&matches.length)return matches;
-     if(matches.length===1)return matches[0];
-     if(matches.length>1)ambiguous=true;
+   for(let i=0;i<groups.length;i++){
+     if(only!==null&&i!==only)continue;
+     const group=groups[i];
+     let candidates=group.selectors;
+     const semantic=candidates.filter(s=>!s.startsWith('body > '));
+     if(semantic.length)candidates=semantic;
+     for(const selector of candidates){
+       let matches;
+       try{matches=[...document.querySelectorAll(selector)].filter(e=>roleMatch(e,loc.role)&&(!group.tag||e.localName===group.tag))}catch{continue}
+       if(multiple&&matches.length)return {matches,selector,index:i};
+       if(matches.length===1)return {matches,selector,index:i};
+       if(matches.length>1)ambiguous=true;
+     }
    }
-   throw Error(ambiguous?'Ambiguous locator; recapture element':'Element not found; recapture element');
+   throw Error(ambiguous?'Ambiguous locator; capture a more specific element':'Element not found; add a hint or recapture');
+ }
+ function find(loc,multiple=false){const r=resolve(loc,multiple);return multiple?r.matches:r.matches[0]}
+ function testLocator(loc,only=null,highlight=true){
+   const result=resolve(loc,loc.role==="response",only);
+   const target=result.matches.at(-1);
+   if(!highlight)return {index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true"};
+   target.scrollIntoView({block:"nearest",behavior:"smooth"});
+   const box=document.createElement("div");box.dataset.webbridgeUi="highlight";
+   box.style.cssText="position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #65e4c6;border-radius:6px;box-shadow:0 0 0 5px #65e4c633,0 0 25px #65e4c688;transition:opacity .25s";
+   document.documentElement.append(box);
+   const refresh=()=>{const r=target.getBoundingClientRect();Object.assign(box.style,{left:r.left+"px",top:r.top+"px",width:r.width+"px",height:r.height+"px"})};
+   refresh();const timer=setInterval(refresh,50);setTimeout(()=>{clearInterval(timer);box.style.opacity="0";setTimeout(()=>box.remove(),250)},1600);
+   return {index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true"};
  }
  function capture(role){
    return new Promise((resolve,reject)=>{
      let selected=null;
      const box=document.createElement('div'), label=document.createElement('div');
-     box.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #53e6c6;background:#53e6c620;border-radius:4px;box-shadow:0 0 0 3px #10182850';
+     box.dataset.webbridgeUi='capture';label.dataset.webbridgeUi='capture';
+     box.style.cssText='transition:all 70ms ease-out;position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #53e6c6;background:#53e6c620;border-radius:4px;box-shadow:0 0 0 3px #10182850';
      label.style.cssText='position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#111b2c;color:#fff;padding:14px 20px;font:600 14px system-ui;border:1px solid #53e6c6;border-radius:12px;pointer-events:none;box-shadow:0 8px 40px #0005';
      label.textContent='WebBridge · Select '+role.replace('_',' ')+' · Esc to cancel';
      document.documentElement.append(box,label);
-     function move(e){selected=e.target;if(!safe(selected))return;let r=selected.getBoundingClientRect();Object.assign(box.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'})}
+     const pick=e=>["send","stop","new_chat"].includes(role)?(e.closest('button,[role=button],a,input[type=button],input[type=submit]')||e):role==="input"?(e.closest('textarea,input,[contenteditable=true],[contenteditable=plaintext-only]')||e):e;
+     function move(e){selected=pick(e.target);if(!roleMatch(selected,role))return;let r=selected.getBoundingClientRect();Object.assign(box.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'})}
      function cleanup(){clearTimeout(timer);box.remove();label.remove();document.removeEventListener('pointermove',move,true);document.removeEventListener('click',click,true);document.removeEventListener('keydown',key,true);cancel=null}
-     function click(e){e.preventDefault();e.stopImmediatePropagation();if(!safe(e.target)){return}const result=selectors(e.target,role);cleanup();resolve(result)}
+     function click(e){e.preventDefault();e.stopImmediatePropagation();const target=pick(e.target);if(!roleMatch(target,role)){return}const result=selectors(target,role);cleanup();resolve(result)}
      function key(e){if(e.key==='Escape'){e.preventDefault();cleanup();reject(Error('Capture cancelled'))}}
      const timer=setTimeout(()=>{cleanup();reject(Error('Capture timed out'))},75000);
      cancel=()=>{cleanup();reject(Error('Capture cancelled'))};
@@ -90,13 +120,13 @@
  function record(){
    return new Promise((resolve,reject)=>{
      const steps=[];
-     const overlay=document.createElement("div");
+     const overlay=document.createElement("div");overlay.dataset.webbridgeUi="record";
      overlay.style.cssText="position:fixed;top:15px;right:15px;z-index:2147483647;background:#132134;color:#e9f2fb;border:1px solid #65e4c6;border-radius:12px;padding:12px;font:13px system-ui;box-shadow:0 6px 25px #0006;display:flex;align-items:center;gap:12px";
      const label=document.createElement("span");label.textContent="● Recording · 0 steps";
      const done=document.createElement("button");done.textContent="Finish";done.style.cssText="background:#65e4c6;color:#102e28;border:0;border-radius:7px;padding:8px;cursor:pointer";
      overlay.append(label,done);document.documentElement.append(overlay);
      const add=(e,operation,extra={})=>{
-       if(steps.length>=50||!safe(e)||overlay.contains(e)||!visible(e))return;
+       if(steps.length>=50||!safe(e)||overlay.contains(e)||e.closest("[data-webbridge-ui]")||!visible(e))return;
        steps.push({operation,target:selectors(e,"action"),...extra});label.textContent="● Recording · "+steps.length+" steps";
      };
      const click=e=>{if(!e.isTrusted)return;const t=e.target.closest("button,a,[role=button],select,input[type=checkbox],input[type=radio]");if(t&&!t.matches("select"))add(t,"click")};
@@ -144,6 +174,7 @@
    }
    return {status:Object.values(elements).every(v=>v==="available")?"ready":"degraded",elements,origin:location.origin};
  }
+ globalThis.__wbTools={capture,testLocator,record,workflow,health,busy:()=>!!cancel,cancel:()=>cancel?.()};
  chrome.runtime.onMessage.addListener((m,s,reply)=>{
    if(s.id!==chrome.runtime.id)return;
    if(m.type==='agent_cancel'){cancel?.();return}

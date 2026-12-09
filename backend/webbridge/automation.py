@@ -27,11 +27,22 @@ class ApiKeyInput(BaseModel):
     name: str = Field(min_length=1,max_length=120)
     models: list[str] = Field(default_factory=list,max_length=100)
 
+class LocatorHint(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    selectors: list[str] = Field(min_length=1,max_length=12)
+    tag: str = Field(max_length=60)
+    @field_validator("selectors")
+    @classmethod
+    def bounded(cls,v):
+        if any(not x or len(x)>1000 for x in v):raise ValueError("Invalid selector length")
+        return v
+
 class Locator(BaseModel):
     model_config=ConfigDict(extra="forbid")
     selectors: list[str] = Field(min_length=1,max_length=12)
     tag: str = Field(max_length=60)
     role: str = Field(max_length=60)
+    hints: list[LocatorHint] = Field(default_factory=list,max_length=8)
     @field_validator("selectors")
     @classmethod
     def bounded(cls,v):
@@ -218,8 +229,9 @@ class Bridge:
             async with self.locks[name]:
                 m=await self.get(name)
                 opened=await self.rpc(m,"open",timeout=30)
+                if m.get("tab_id")!=opened.get("tab_id"):
+                    m["status"]="draft"
                 m["tab_id"]=opened.get("tab_id")
-                m["status"]="draft"
                 await self.save(m)
                 return m
 
