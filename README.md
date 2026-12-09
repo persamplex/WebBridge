@@ -179,3 +179,7 @@ Before pasting, the agent explicitly clears existing composer content using nati
 ### Direct text insertion (v0.6.7)
 
 The agent no longer dispatches clipboard or paste events to insert API prompts. Rich editors receive native insertText, with a beforeinput fallback only when the editor remains empty; ordinary text fields use their native value setter. Existing composer drafts are cleared first. The exact logical-text check and failed-request TTL safeguards remain enabled. This avoids paste handlers that turn large messages into attachments, but native insertion of very large multiline documents can be slow. Existing attachments created by older clients must be removed manually or the old tab closed; arbitrary attachment removal is not automated.
+
+### Verified incremental text insertion (v0.6.8)
+
+For rich editors, native insertText now uses bounded batches and verifies the committed logical-text prefix after every insertion. If an editor commits only part of a batch, the agent resumes at the confirmed offset and reduces the batch size. A stalled insertion may be attempted in a smaller batch or with a native paragraph break. No clipboard or paste events are used. The complete message must match before submission; a genuine mismatch or persistent editor limit still prevents sending. Tests simulate per-insertion truncation, not a site's global message length limit.
