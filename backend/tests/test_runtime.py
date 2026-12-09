@@ -143,3 +143,34 @@ def test_site_group_deletion_revokes_scoped_keys(tmp_path):
         assert c.get("/v1/models",headers={"Authorization":"Bearer "+allkey["key"]}).status_code==200
         assert c.delete("/api/models/keep-model",headers=admin).status_code==200
         assert c.delete("/api/clients/"+one["id"],headers=admin).status_code==200
+
+
+def test_profile_recovery_configuration(tmp_path):
+    url=f"sqlite+aiosqlite:///{tmp_path/'recovery.db'}"
+    async def setup():
+        engine=create_async_engine(url)
+        async with engine.begin() as conn:await conn.run_sync(Base.metadata.create_all)
+        await engine.dispose()
+    asyncio.run(setup())
+    origin={"origin":"chrome-extension://test"}
+    with TestClient(create_app(Settings(url,TOKEN,extension_origins=(origin["origin"],))),base_url="https://testserver") as c:
+        admin={"Authorization":"Bearer "+TOKEN}
+        one=c.post("/api/clients",headers=admin,json={"name":"One"}).json()
+        with c.websocket_connect("wss://testserver/ws/browser",headers=origin) as ws:
+            ws.send_json({"type":"auth","key":one["key"]})
+            assert ws.receive_json()["type"]=="auth_ok"
+            ws.send_json({"type":"studio_request","id":"create","operation":"create","data":{"name":"new-model","url":"https://example.com/","tab_id":4}})
+            m=ws.receive_json()["result"]
+            policy={"enabled":True,"steps":["clear_site_data","reload"],"no_response_seconds":10}
+            assert c.put("/api/models/new-model/recovery",json=policy).status_code==401
+            assert c.put("/api/models/new-model/recovery",headers=admin,json={"enabled":True,"steps":["arbitrary"]}).status_code==422
+            saved_policy=c.put("/api/models/new-model/recovery",headers=admin,json=policy)
+            assert saved_policy.status_code==200,saved_policy.text
+            assert saved_policy.json()["recovery"]["steps"]==policy["steps"]
+            clone=c.post("/api/models/new-model/profiles",headers=admin,json={"name":"new-profile","client_id":one["id"]})
+            assert clone.status_code==201,clone.text
+            cloned=clone.json()
+            assert cloned["profile"]!=m["profile"] and cloned["elements"]==m["elements"]
+            assert cloned["status"]=="draft" and cloned["tab_id"] is None and not cloned["recovery"]["enabled"]
+            assert cloned["source_model"]=="new-model"
+

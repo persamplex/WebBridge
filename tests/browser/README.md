@@ -9,3 +9,5 @@ Run localization_smoke.py with the same environment variables and isolated test 
 Run scope_font_smoke.py for cross-scope diagnostics, explicit scope repair, stable editor attribute fallback after an HTML tag change, hidden elements, local Persian font loading, and localization regression checks.
 
 Run playground_smoke.py with the same test environment to verify automatic same-URL page detection, shared composer mapping, accelerated exact validation without a Stop control, ordinary SSE quiet-time behavior, cancellation, and Persian RTL.
+
+Run recovery_smoke.py against an isolated test environment. Test-only extension manifest must grant browsingData and localhost/127.0.0.1 host permissions. Covers profile cloning, policy settings, refusal without local permission, send/response failure, origin-scoped storage/cookie clearing and no duplicate submission. Never use a personal Chrome profile for destructive recovery tests.

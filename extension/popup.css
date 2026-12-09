@@ -3,3 +3,5 @@
 .lang-toggle{font-size:10px;font-weight:700;width:27px}.headright{gap:4px}html[dir=rtl],html[dir=rtl] body{font-family:Tahoma,"Segoe UI",Arial,sans-serif;letter-spacing:normal}html[dir=rtl] .brand h1,html[dir=rtl] .telemetry strong,html[dir=rtl] .overline,html[dir=rtl] .telemetry span{letter-spacing:normal}html[dir=rtl] .brand h1,html[dir=rtl] #site,html[dir=rtl] input,html[dir=rtl] #ping{direction:ltr;unicode-bidi:isolate}html[dir=rtl] .secret button{right:auto;left:4px}html[dir=rtl] .secret input{padding:7px 8px 7px 48px}html[dir=rtl] .primary{white-space:normal;line-height:1.55}html[dir=rtl] .brand small{max-width:85px}
 
 @font-face{font-family:Vazirmatn;src:url("fonts/Vazirmatn.woff2") format("woff2");font-weight:100 900;font-display:swap}html[dir=rtl],html[dir=rtl] body{font-family:Vazirmatn,Tahoma,sans-serif;line-height:1.65}html[dir=rtl] button{font-weight:550}
+
+.recovery-permission{margin-top:8px;font-size:11px;color:#a6b8ca}.recovery-permission summary{cursor:pointer}.recovery-permission p{line-height:1.55}.recovery-permission button{width:100%;margin-top:6px}

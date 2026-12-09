@@ -21,7 +21,7 @@ class ModelInput(BaseModel):
     url: str = Field(max_length=2048)
 
 class CaptureInput(BaseModel):
-    role: str = Field(pattern=r"^(input|send|response|stop|new_chat|completion|private_chat|private_indicator)$")
+    role: str = Field(pattern=r"^(input|send|response|stop|new_chat|completion|private_chat|private_indicator|reasoning)$")
 
 class ApiKeyInput(BaseModel):
     name: str = Field(min_length=1,max_length=120)
@@ -55,15 +55,26 @@ class Locator(BaseModel):
 
 class RecordedStep(BaseModel):
     model_config=ConfigDict(extra="forbid")
-    operation: str = Field(pattern=r"^(click|fill|key|select|scroll)$")
+    operation: str = Field(pattern=r"^(click|fill|key|select|scroll|range|choose|verify)$")
     target: Locator
     value_from: str | None = None
     key: str | None = None
     direction: int | None = None
+    fixed_value: str | None = Field(default=None,max_length=300)
+    check: str | None = Field(default=None,pattern=r"^(text|aria-valuenow|aria-valuetext|aria-checked|aria-selected|aria-pressed|data-state)$")
 
     def clean(self):
         item={"operation":self.operation,"target":self.target.model_dump()}
         if self.operation in {"fill","select"}:item["value_from"]="value"
+        if self.operation in {"range","choose","verify"}:
+            if self.fixed_value is None:raise ValueError("Missing recorded control value")
+            if self.operation=="range":
+                import math
+                if not math.isfinite(float(self.fixed_value)):raise ValueError("Invalid slider value")
+            if self.operation=="verify":
+                if self.check is None:raise ValueError("Missing verification type")
+                item["check"]=self.check
+            item["fixed_value"]=self.fixed_value
         if self.operation=="key":
             if self.key not in {"Enter","Escape","Tab","ArrowDown","ArrowUp"}:raise ValueError("Unsupported key")
             item["key"]=self.key
@@ -114,14 +125,35 @@ def website_origin(value):
 class ReassignInput(BaseModel):
     client_id: str
 
+class RecoveryConfig(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    enabled: bool = False
+    on_send_failure: bool = True
+    on_response_failure: bool = True
+    no_response_seconds: int = Field(default=55,ge=10,le=90)
+    steps: list[str] = Field(default_factory=lambda:["reload"],max_length=3)
+    @field_validator("steps")
+    @classmethod
+    def validate_steps(cls,v):
+        if not v or len(set(v))!=len(v) or any(x not in {"reload","home","clear_site_data"} for x in v):
+            raise ValueError("Invalid recovery steps")
+        return v
+
+class ProfileInput(BaseModel):
+    name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}$")
+    client_id: str
+
 class ChatOptions(BaseModel):
     new_chat: bool = False
     private_chat: bool = False
     history_mode: str = Field(default="transcript",pattern=r"^(transcript|append)$")
+    stream_mode: str = Field(default="auto",pattern=r"^(auto|live|buffered)$")
+    include_reasoning: bool = False
     actions: dict[str,str] = Field(default_factory=dict,max_length=20)
 
 class ChatInput(BaseModel):
     model: str
+    reasoning_effort: str | None = Field(default=None,pattern=r"^(none|minimal|low|medium|high|xhigh)$")
     messages: list[dict] = Field(min_length=1, max_length=100)
     stream: bool = False
     webbridge: ChatOptions = Field(default_factory=ChatOptions)
@@ -185,12 +217,17 @@ class Bridge:
         if not job or job[0] != client_id or job[1] is not connection:
             return
         if job[2].full():
-            if msg.get("type")=="rpc_delta":return
+            if msg.get("type") in {"rpc_delta","rpc_progress"}:return
             while job[2].full():job[2].get_nowait()
         if msg.get("type") == "rpc_delta":
             content = msg.get("text")
             if isinstance(content,str) and len(content) <= 500000:
                 job[2].put_nowait(("delta",content))
+        elif msg.get("type") == "rpc_progress":
+            reasoning=msg.get("reasoning","")
+            phase=msg.get("phase")
+            if isinstance(reasoning,str) and len(reasoning)<=100000 and phase in {"thinking","responding","generating","waiting","recovering"}:
+                job[2].put_nowait(("progress",{"reasoning":reasoning,"phase":phase,"stop":msg.get("stop") is True}))
         elif msg.get("type") == "rpc_result":
             job[2].put_nowait(("result",msg))
         elif msg.get("type") == "rpc_error":
@@ -206,7 +243,7 @@ class Bridge:
             raise HTTPException(422,"Capture a new-chat button or choose Home URL")
         return await self.rpc(model,"start_session",{"strategy":strategy,"home_url":config["home_url"],"elements":model["elements"],"workflows":model.get("workflows",{})},timeout=35)
 
-    async def rpc(self, model, command, args=None, on_delta=None, timeout=100):
+    async def rpc(self, model, command, args=None, on_delta=None, timeout=100, on_progress=None):
         client_id = model["client_id"]
         connection = self.registry.items.get(client_id)
         if not connection:
@@ -216,8 +253,9 @@ class Bridge:
         queue = asyncio.Queue(maxsize=256)
         self.pending[rid]=(client_id,connection,queue)
         await self.event(command+".start",model["name"],rid)
+        stop_generation=False
         try:
-            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
+            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"recovery":model.get("recovery") or {},"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
             async with asyncio.timeout(timeout):
                 while True:
                     if self.registry.items.get(client_id) is not connection:
@@ -229,8 +267,15 @@ class Bridge:
                     if kind=="delta":
                         if on_delta: await on_delta(data)
                         continue
+                    if kind=="progress":
+                        if data.get("phase")=="recovering":await self.event("recovery.start",model["name"],rid)
+                        if on_progress:await on_progress(data)
+                        continue
                     await self.event(command+".done",model["name"],rid,f"{round((time.monotonic()-started)*1000)} ms")
                     return data.get("result")
+        except asyncio.CancelledError:
+            stop_generation=command=="chat"
+            raise
         except TimeoutError:
             await self.event(command+".timeout",model["name"],rid)
             raise HTTPException(504,"Browser operation timed out; do not retry submissions blindly")
@@ -240,7 +285,7 @@ class Bridge:
         finally:
             self.pending.pop(rid,None)
             try:
-                await connection.socket.send_json({"type":"rpc_cancel","id":rid})
+                await connection.socket.send_json({"type":"rpc_cancel","id":rid,**({"stop_generation":True} if stop_generation else {})})
             except Exception:
                 pass
 
@@ -267,6 +312,29 @@ class Bridge:
                 opened=await self.rpc(m,"open",timeout=30)
                 m["tab_id"]=opened.get("tab_id")
                 await self.save(m)
+                return m
+
+        @app.post("/api/models/{name}/profiles",dependencies=auth,status_code=201)
+        async def clone_profile(name:str,payload:ProfileInput):
+            if name==payload.name:raise HTTPException(409,"Choose a new profile ID")
+            async with self.locks[name]:
+                source=await self.get(name)
+            async with self.locks[payload.name]:
+                if any(m["name"]==payload.name for m in await self.models()):raise HTTPException(409,"Model name already exists")
+                if payload.client_id not in self.registry.items:raise HTTPException(503,"Connect the target client first")
+                m={"name":payload.name,"url":source["url"],"client_id":payload.client_id,"profile":str(uuid4()),"source_model":source.get("source_model") or name,"tab_id":None,"elements":source["elements"],"workflows":source.get("workflows",{}),"session":source.get("session"),"recovery":RecoveryConfig().model_dump(),"status":"draft","version":1,"validation":[]}
+                await self.save(m)
+                await self.event("profile.create",m["name"],detail="Cloned configuration; browser data not copied")
+                return m
+
+        @app.put("/api/models/{name}/recovery",dependencies=auth)
+        async def configure_recovery(name:str,payload:RecoveryConfig):
+            if self.locks[name].locked():raise HTTPException(409,"Model is busy. Cancel or wait before editing.")
+            async with self.locks[name]:
+                m=await self.get(name)
+                m["recovery"]=payload.model_dump();m["version"]+=1
+                await self.save(m)
+                await self.event("recovery.configure",name,detail="enabled" if payload.enabled else "disabled")
                 return m
 
         @app.post("/api/models/{name}/open",dependencies=auth)
@@ -324,7 +392,7 @@ class Bridge:
 
         @app.post("/api/models/import",dependencies=auth,status_code=201)
         async def import_model(data:ImportInput):
-            allowed={"input","send","response","stop","new_chat","completion","private_chat","private_indicator"}
+            allowed={"input","send","response","stop","new_chat","completion","private_chat","private_indicator","reasoning"}
             if not set(data.elements)<=allowed or any(len(selector)>1000 for loc in data.elements.values() for selector in loc.selectors):
                 raise HTTPException(422,"Unsupported or oversized locator")
             workflows={}
@@ -532,7 +600,7 @@ class Bridge:
 
         @app.get("/v1/models")
         async def api_models(scope=Depends(self.api_access)):
-            return {"object":"list","data":[{"id":m["name"],"object":"model","owned_by":"webbridge"} for m in await self.models() if m["status"]=="ready" and (not scope or m["name"] in scope)]}
+            return {"object":"list","data":[{"id":m["name"],"object":"model","owned_by":"webbridge","webbridge":{"reasoning_efforts":[n.removeprefix("reasoning_") for n,steps in m.get("workflows",{}).items() if n.startswith("reasoning_") and steps and steps[-1].get("operation") in {"range","choose","verify"}]}} for m in await self.models() if m["status"]=="ready" and (not scope or m["name"] in scope)]}
 
         @app.post("/v1/chat/completions")
         async def chat(payload:ChatInput,request:Request,scope=Depends(self.api_access)):
@@ -540,9 +608,9 @@ class Bridge:
 
         @app.post("/api/playground/chat",dependencies=auth)
         async def playground_chat(payload:ChatInput,request:Request):
-            return await execute_chat(payload,request,[])
+            return await execute_chat(payload,request,[],playground=True)
 
-        async def execute_chat(payload:ChatInput,request:Request,scope):
+        async def execute_chat(payload:ChatInput,request:Request,scope,playground=False):
             if scope and payload.model not in scope:raise HTTPException(403,"API key cannot access this model")
             m=await self.get(payload.model)
             if m["status"]!="ready":
@@ -557,37 +625,58 @@ class Bridge:
                 raise HTTPException(422,"Invalid prompt length")
             rid="chatcmpl-"+uuid4().hex
             created=int(datetime.now(timezone.utc).timestamp())
-            async def execute(on_delta=None):
+            include_reasoning=playground or payload.webbridge.include_reasoning
+            async def execute(on_delta=None,on_progress=None):
                 async with self.locks[m["name"]]:
                     latest=await self.get(m["name"])
                     if latest["status"]!="ready": raise HTTPException(409,"Model configuration changed")
                     workflows=latest.get("workflows",{})
                     requested=dict(payload.webbridge.actions)
                     config=latest.get("session") or {}
-                    if payload.webbridge.private_chat or payload.webbridge.new_chat or config.get("fresh_each_request"):
-                        await self.start_session(latest,private=payload.webbridge.private_chat)
+                    if payload.reasoning_effort is not None:
+                        action="reasoning_"+payload.reasoning_effort
+                        steps=workflows.get(action)
+                        if not steps or steps[-1].get("operation") not in {"range","choose","verify"}:
+                            raise HTTPException(422,"Record and verify the requested reasoning preset in Studio first: "+action)
+                        if any(name.startswith("reasoning_") for name in requested):
+                            raise HTTPException(422,"Use reasoning_effort or a reasoning action, not both")
+                        requested[action]=""
                     prepared=[]
                     for action,value in requested.items():
                         steps=workflows.get(action)
                         if not steps and action=="new_chat" and "new_chat" in latest["elements"]:steps=[{"operation":"click","target":latest["elements"]["new_chat"]}]
                         if not steps or len(value)>5000:raise HTTPException(422,"Unknown or invalid model action: "+action)
+                        if action.startswith("reasoning_") and steps[-1].get("operation") not in {"range","choose","verify"}:
+                            raise HTTPException(422,"Reasoning preset has no final verification: "+action)
                         prepared.append((steps,value))
+                    if payload.webbridge.private_chat or payload.webbridge.new_chat or config.get("fresh_each_request"):
+                        await self.start_session(latest,private=payload.webbridge.private_chat)
                     for steps,value in prepared:
                         await self.rpc(latest,"workflow",{"steps":steps,"value":value},timeout=60)
-                    return await self.rpc(latest,"chat",{"elements":latest["elements"],"prompt":prompt},on_delta=on_delta)
+                    return await self.rpc(latest,"chat",{"elements":latest["elements"],"prompt":prompt,"include_reasoning":include_reasoning,"allow_recovery":True},on_delta=on_delta,on_progress=on_progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") else 100)
             if not payload.stream:
-                answer=await execute()
-                return {"id":rid,"object":"chat.completion","created":created,"model":m["name"],"choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]}
+                reasoning=""
+                async def observe(progress):
+                    nonlocal reasoning
+                    reasoning=progress["reasoning"]
+                answer=await execute(on_progress=observe)
+                return {"id":rid,"object":"chat.completion","created":created,"model":m["name"],"choices":[{"index":0,"message":{"role":"assistant","content":answer,**({"reasoning_content":reasoning} if include_reasoning and reasoning else {})},"finish_reason":"stop"}]}
+            # OpenAI-style SSE is append-only. A reasoning preset may revise earlier
+            # text, so auto mode buffers the public API until the final answer.
+            # The private dashboard protocol can carry corrective snapshots.
+            buffered=not playground and (payload.webbridge.stream_mode=="buffered" or
+                (payload.webbridge.stream_mode=="auto" and (include_reasoning or payload.reasoning_effort is not None or any(n.startswith("reasoning_") for n in payload.webbridge.actions))))
             async def stream():
                 q=asyncio.Queue()
                 async def delta(s): await q.put(("delta",s))
+                async def progress(s): await q.put(("progress",s))
                 async def work():
-                    try: await q.put(("done",await execute(delta)))
+                    try: await q.put(("done",await execute(delta,progress)))
                     except Exception as e: await q.put(("error",str(e.detail) if isinstance(e,HTTPException) else "Execution failed"))
                 task=asyncio.create_task(work())
-                sent=""
-                def chunk(content=None,finish=None):
-                    d={"content":content} if content is not None else ({} if finish else {"role":"assistant"})
+                sent="";reasoning=""
+                def chunk(content=None,finish=None,reason=None):
+                    d={"reasoning_content":reason} if reason is not None else {"content":content} if content is not None else ({} if finish else {"role":"assistant"})
                     return "data: "+json.dumps({"id":rid,"object":"chat.completion.chunk","created":created,"model":m["name"],"choices":[{"index":0,"delta":d,"finish_reason":finish}]})+"\n\n"
                 try:
                     yield chunk()
@@ -597,6 +686,17 @@ class Bridge:
                             yield ": heartbeat\n\n"; continue
                         if kind=="error":
                             yield "data: "+json.dumps({"error":{"message":value,"type":"browser_error"}})+"\n\n"; break
+                        if kind=="progress":
+                            reasoning=value["reasoning"]
+                            if playground:
+                                yield "data: "+json.dumps({"webbridge_progress":value})+"\n\n"
+                            continue
+                        if buffered and kind=="delta":continue
+                        if kind=="done" and include_reasoning and reasoning and not playground:
+                            yield chunk(reason=reasoning)
+                        if playground and not value.startswith(sent):
+                            yield "data: "+json.dumps({"webbridge_snapshot":value})+"\n\n"
+                            sent=value
                         if not value.startswith(sent):
                             yield "data: "+json.dumps({"error":{"message":"Website revised already-streamed text","type":"stream_correction"}})+"\n\n"; break
                         if len(value)>len(sent):

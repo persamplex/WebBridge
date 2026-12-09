@@ -6,14 +6,14 @@
  const safe = e => e && !e.closest('input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete*=cc-]');
  const visible=e=>safe(e)&&e.isConnected&&e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden],[aria-hidden=true]');
  let uiLang="en";const tr=x=>globalThis.WB_I18N?.translate(x,uiLang)||x;
- const roleLabels={input:"Message input",send:"Send button",response:"Assistant response",stop:"Stop generation",completion:"Completion indicator",new_chat:"New chat",private_chat:"Private chat",private_indicator:"Private mode indicator"};
+ const roleLabels={input:"Message input",send:"Send button",response:"Assistant response",reasoning:"Visible reasoning",stop:"Stop generation",completion:"Completion indicator",new_chat:"New chat",private_chat:"Private chat",private_indicator:"Private mode indicator"};
  const roleLabel=role=>uiLang==="fa"?tr(roleLabels[role]||role):role.replace("_"," ");
  const docId=crypto.randomUUID(),ids=new WeakMap();let seq=0,context='any';
- const control='button,a,input,textarea,select,[role=button],[role=menuitem],[role=combobox],[contenteditable=true]';
+ const control='button,a,input,textarea,select,[role=button],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=option],[role=radio],[role=slider],[role=combobox],[contenteditable=true]';
  const esc=CSS.escape;
  function selectors(e,role){
    const out=[];
-   if(e.id&&role!=='response') out.push('#'+esc(e.id));
+   if(e.id&&!['response','reasoning'].includes(role)) out.push('#'+esc(e.id));
    for(const a of ['data-message-author-role','data-author-role','data-role','data-testid','data-test','aria-label','placeholder','name','role']){
      const v=e.getAttribute(a);
      if(v && v.length<150) out.push(e.localName+'['+a+'="'+v.replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"]');
@@ -29,13 +29,15 @@
    }
    let path=[],p=e;
    while(p&&p!==document.body){let tag=p.localName;let n=1,q=p;while(q.previousElementSibling){q=q.previousElementSibling;if(q.localName===tag)n++}path.unshift(tag+':nth-of-type('+n+')');p=p.parentElement}
-   if(role!=='response')out.push('body > '+path.join(' > '));
-   return {selectors:[...new Set(out)].filter(s=>{try{return [...document.querySelectorAll(s)].includes(e)}catch{return false}}),tag:e.localName,role,...(role==='private_indicator'&&e.innerText?.trim()?{expected_text:e.innerText.trim().replace(/\s+/g,' ').slice(0,300)}:{})};
+   if(!['response','reasoning'].includes(role))out.push('body > '+path.join(' > '));
+   return {selectors:[...new Set(out)].filter(s=>{try{return [...document.querySelectorAll(s)].includes(e)}catch{return false}}),tag:e.localName,role,...((role==='private_indicator'||role==='action_option')&&e.innerText?.trim()?{expected_text:e.innerText.trim().replace(/\s+/g,' ').slice(0,300)}:{})};
  }
  function roleMatch(e,role){
    if(!visible(e)||e.closest('[data-webbridge-ui]'))return false;
    if(role==="input")return e.matches('textarea,input[type=text],input:not([type]),input[type=search]')||(e.isContentEditable&&!e.parentElement?.isContentEditable);
    if(["send","stop","new_chat","private_chat"].includes(role))return e.matches('button,[role=button],a,input[type=button],input[type=submit]')||!!e.closest('button,[role=button],a,input[type=button],input[type=submit]');
+   if(role==="action_option")return e.matches("button,a,[role=button],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=option],[role=radio],[role=tab],input[type=radio],input[type=checkbox]");
+   if(role==="reasoning")return !e.matches("html,body,main,nav,header,footer")&&!e.closest('[data-role="user"],[data-message-author-role="user"]')&&!!(e.innerText||"").trim();
    if(role==="response")return !e.closest(control)&&!e.matches('html,body,main,nav,header,footer,[role=log]')&&!e.closest('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('textarea,[contenteditable=true],input[type=text]')&&!!(e.innerText||e.textContent||"").trim();
    return true;
  }
@@ -86,8 +88,8 @@
  }
  function find(loc,multiple=false){const r=resolve(loc,multiple);return multiple?r.matches:r.matches[0]}
  function testLocator(loc,only=null,highlight=true){
-   const result=resolve(loc,loc.role==="response",only,true),target=result.matches.at(-1);
-   const info={index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,preview:loc.role==="response"?responseText(target).slice(0,200):"",disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true",phase:result.phase,currentPhase:result.currentPhase,scopeMismatch:result.scopeMismatch,relaxed:result.relaxed};
+   const result=resolve(loc,["response","reasoning"].includes(loc.role),only,true),target=result.matches.at(-1);
+   const info={index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,preview:loc.role==="response"?responseText(target).slice(0,200):loc.role==="reasoning"?(target.innerText||"").trim().slice(0,200):"",disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true",phase:result.phase,currentPhase:result.currentPhase,scopeMismatch:result.scopeMismatch,relaxed:result.relaxed};
    if(!highlight)return info;
    target.scrollIntoView({block:"nearest",behavior:"smooth"});
    document.querySelectorAll('[data-webbridge-ui="highlight"]').forEach(x=>x.remove());
@@ -123,15 +125,23 @@
      window.addEventListener('pointermove',move,true);window.addEventListener('click',click,true);window.addEventListener('keydown',key,true);window.addEventListener('pagehide',leave,{once:true});
    });
  }
- function responseText(e){
+ // Exclude explicitly marked reasoning/status UI, not arbitrary prose containing the word "thinking".
+ const reasoningUI='[data-role="reasoning"],[data-role="thinking"],[data-message-author-role="reasoning"],[data-testid="thinking-indicator"],[data-testid="reasoning-indicator"],[data-testid="thinking-status"],[data-testid="reasoning-status"],[data-testid="thinking-content"],[data-testid="reasoning-content"],[data-testid="reasoning-panel"],[role="status"],[role="progressbar"]';
+ const transientText=text=>/^(?:thinking|reasoning|processing|generating(?: response)?|working(?: on it)?|در حال (?:تفکر|فکر کردن|پردازش|تولید پاسخ)|درحال (?:تفکر|فکر کردن|پردازش|تولید پاسخ))(?:\s*[.…]+)?$/iu.test(text.trim());
+ function responseInfo(e,extra=[]){
+   if(e.closest(reasoningUI)||extra.some(x=>x===e||x.contains(e)))return {text:"",pending:visible(e)};
+   const excluded='button,[role=button],script,style,svg,[hidden],[aria-hidden=true],[data-webbridge-ui],'+reasoningUI;
    const clone=e.cloneNode(true);
-   clone.querySelectorAll('button,[role=button],script,style,svg,[aria-hidden=true],[data-webbridge-ui]').forEach(x=>x.remove());
-   // innerText on the real node preserves line breaks; clone removes controls.
-   if(!e.querySelector('button,[role=button],svg,[aria-hidden=true]'))return (e.innerText||e.textContent||'').trim();
+   const original=[...e.querySelectorAll("*")],copied=[...clone.querySelectorAll("*")];
+   for(let i=original.length-1;i>=0;i--)if(extra.includes(original[i])||original[i].matches(excluded)||getComputedStyle(original[i]).display==="none"||getComputedStyle(original[i]).visibility==="hidden")copied[i].remove();
    const parts=[];
    function walk(n){if(n.nodeType===Node.TEXT_NODE){parts.push(n.textContent);return}if(n.nodeType!==Node.ELEMENT_NODE)return;const block=/^(P|DIV|LI|PRE|H[1-6]|BLOCKQUOTE|BR|TR)$/.test(n.tagName);if(block)parts.push('\n');n.childNodes.forEach(walk);if(block)parts.push('\n')}
-   walk(clone);return parts.join('').replace(/\n{3,}/g,'\n\n').trim();
+   // Preserve the browser's whitespace rendering when no UI needs to be removed.
+   const text=(!e.querySelector(excluded)&&original.length===clone.querySelectorAll("*").length?(e.innerText||e.textContent||""): (walk(clone),parts.join('').replace(/\n{3,}/g,'\n\n'))).trim();
+   if(transientText(text))return {text:"",pending:true};
+   return {text,pending:!text&&[...e.querySelectorAll(reasoningUI)].some(visible)};
  }
+ function responseText(e){return responseInfo(e).text}
  function phaseFor(args){
    let home;try{home=new URL(args.session?.home_url||location.origin)}catch{return 'any'}
    const samePath=location.pathname.replace(/\/$/,'')===home.pathname.replace(/\/$/,'');
@@ -156,7 +166,7 @@
    }finally{context=before}
  }
  function autoCaptureScope(loc,args,observed){
-   if(loc.role==="response")return 'chat';
+   if(["response","reasoning"].includes(loc.role))return 'chat';
    // Stable shared composer anchors can work in both views; scoped alternatives still win.
    if(["input","send"].includes(loc.role)&&loc.selectors.some(s=>/^[a-z][a-z0-9-]*\[(?:data-testid|data-test)=/i.test(s)))return 'any';
    return observed;
@@ -171,14 +181,54 @@
      try{matches.push(...resolve(loc,true,i).matches)}catch{}
    }
    matches=[...new Set(matches)].filter(e=>!matches.some(x=>x!==e&&x.contains(e))).sort((a,b)=>a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1);
-   const responses=matches.slice(-100).map(e=>{if(!ids.has(e))ids.set(e,++seq);return {id:ids.get(e),text:responseText(e).slice(0,500000)}}).filter(x=>x.text);
-   function marker(role){try{const e=find(args.elements[role]);if(role==='stop'&&(e.disabled||e.getAttribute('aria-disabled')==='true'))return null;if(!ids.has(e))ids.set(e,++seq);return String(ids.get(e))}catch{return null}}
-   return {doc:docId,phase:context,responses,stop:marker('stop'),complete:marker('completion'),url:location.href};
+   let explicit=[];
+   const reasoning=args.elements.reasoning;
+   if(reasoning)for(let i=0;i<1+(reasoning.hints||[]).length;i++){
+     const g=i?reasoning.hints[i-1]:reasoning;
+     if(g.phase&&g.phase!=="any"&&g.phase!==context)continue;
+     try{explicit.push(...resolve(reasoning,true,i).matches)}catch{}
+   }
+   const reasoningNodes=[...new Set([...explicit,...matches.flatMap(e=>[...e.querySelectorAll(reasoningUI)].filter(x=>!x.matches('[role="status"],[role="progressbar"],[data-testid$="-indicator"],[data-testid$="-status"]')))])]
+     .filter(e=>visible(e)&&!e.closest('[data-role="user"],[data-message-author-role="user"],[data-webbridge-ui]'));
+   const reasoningRows=reasoningNodes.filter(e=>!reasoningNodes.some(x=>x!==e&&x.contains(e))).map(e=>{
+     if(!ids.has(e))ids.set(e,++seq);
+     const text=(e.innerText||"").trim();
+     return {id:ids.get(e),text:transientText(text)?"":text.slice(0,100000)}
+   }).filter(x=>x.text);
+   const observed=matches.slice(-100).map(e=>{if(!ids.has(e))ids.set(e,++seq);const info=responseInfo(e,explicit);return {id:ids.get(e),text:info.text.slice(0,500000),pending:info.pending}});
+   const responses=observed.filter(x=>x.text).map(({id,text})=>({id,text}));
+   let complete=null;try{const e=find(args.elements.completion);if(!ids.has(e))ids.set(e,++seq);complete=String(ids.get(e))}catch{}
+   const stop=stopControl(args);
+   if(stop&&!ids.has(stop))ids.set(stop,++seq);
+   return {doc:docId,phase:context,responses,reasoning:reasoningRows.slice(-100),thinking:observed.at(-1)?.pending===true,stop:stop?String(ids.get(stop)):null,complete,url:location.href};
+ } 
+ function stopControl(args){
+   let send=null;try{send=find(args.elements.send)}catch{}
+   const identity=e=>[e.getAttribute("data-testid"),e.getAttribute("aria-label"),e.getAttribute("title"),e.innerText].filter(Boolean).join(" ");
+   const active=e=>visible(e)&&!e.disabled&&e.getAttribute("aria-disabled")!=="true";
+   const named=e=>/(?:^|[\s_-])(?:stop(?:[\s_-](?:generating|generation|response))?|cancel generation)(?:$|[\s_-])|توقف (?:تولید|پاسخ)|قطع پاسخ/iu.test(identity(e))&&!/stop recording|stop listening|stop voice/i.test(identity(e));
+   const candidates=[...document.querySelectorAll('button[data-testid="composer-stop"],button[aria-label="Stop generating" i],button[aria-label="Stop generation" i],button[aria-label="Stop response" i],[role="button"][aria-label="Stop generating" i],button[aria-label="توقف تولید پاسخ"]')].filter(e=>active(e)&&named(e));
+   if(candidates.length===1)return candidates[0];
+   try{
+     const match=resolve(args.elements.stop),e=match.matches[0];
+     if(!named(e)&&!/^#[^ ]+$|\[(?:data-testid|data-test|aria-label|title)=/.test(match.selector))return null;
+     if(!active(e)||/\bsend\b|composer-send|ارسال/iu.test(identity(e))||(!named(e)&&send===e))return null;
+     return e;
+   }catch{return null}
+ }
+ function stopGeneration(args){
+   // Clicking on cancellation is intentionally stricter than observing a manually mapped marker.
+   const e=stopControl(args);
+   if(!e)return {stopped:false};
+   const identity=[e.getAttribute("data-testid"),e.getAttribute("aria-label"),e.getAttribute("title"),e.innerText].filter(Boolean).join(" ");
+   if(!/\bstop\b|cancel generation|توقف|قطع پاسخ/iu.test(identity)||/recording|listening|voice|ارسال|\bsend\b/iu.test(identity))return {stopped:false};
+   e.click();return {stopped:true};
+
  }
  async function prepare(args){
    context=phaseFor(args);
    const baseline=snapshot(args),input=find(args.elements.input);
-   if(baseline.stop)throw Error('Website is still generating. Wait or stop it before sending another message.');
+   if(baseline.stop||baseline.thinking)throw Error('Website is still generating. Wait or stop it before sending another message.');
    if(input.disabled||input.readOnly)throw Error('Input unavailable');
    input.focus();
    if(input.isContentEditable){input.textContent=args.prompt;input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:args.prompt}))}
@@ -236,26 +286,55 @@
      throw Error('Response completion timed out');
    }finally{observer?.disconnect();cancel=null}
  }
- function record(){
+ const sliderSelector='input[type=range],[role=slider]';
+ const optionSelector='button,a,[role=button],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=option],[role=radio],[role=tab],input[type=checkbox],input[type=radio]';
+ const verifyAttrs=["aria-valuetext","aria-valuenow","aria-checked","aria-selected","aria-pressed","data-state"];
+ const valueOf=(e,attr)=>attr==="text"?(e.innerText||e.textContent||"").trim().replace(/\s+/g," "):e.getAttribute(attr);
+ const sliderValue=e=>e.matches('input[type=range]')?e.value:e.getAttribute('aria-valuenow');
+ function record(preset=false){
    return new Promise((resolve,reject)=>{
-     const steps=[];
+     const steps=[];let verifying=false,route=location.href;
      const overlay=document.createElement("div");overlay.dataset.webbridgeUi="record";
-     overlay.style.cssText="position:fixed;top:15px;right:15px;z-index:2147483647;background:#132134;color:#e9f2fb;border:1px solid #65e4c6;border-radius:12px;padding:12px;font:13px system-ui;box-shadow:0 6px 25px #0006;display:flex;align-items:center;gap:12px";
-     const label=document.createElement("span");label.textContent=tr("● Recording · ")+0+tr(" steps");
-     const done=document.createElement("button");done.textContent=tr("Finish");done.style.cssText="background:#65e4c6;color:#102e28;border:0;border-radius:7px;padding:8px;cursor:pointer";
-     overlay.append(label,done);overlay.dir=uiLang==="fa"?"rtl":"ltr";document.documentElement.append(overlay);
-     const add=(e,operation,extra={})=>{
+     overlay.style.cssText="position:fixed;top:15px;right:15px;z-index:2147483647;background:#132134;color:#e9f2fb;border:1px solid #65e4c6;border-radius:12px;padding:12px;font:13px system-ui;box-shadow:0 6px 25px #0006;display:flex;align-items:center;gap:12px;max-width:90vw";
+     const label=document.createElement("span");
+     const makeButton=(text)=>{const b=document.createElement("button");b.textContent=tr(text);b.style.cssText="background:#65e4c6;color:#102e28;border:0;border-radius:7px;padding:8px;cursor:pointer";return b};
+     const done=makeButton("Finish"),verify=makeButton("Verify selection"),abort=makeButton("Cancel");
+     const refresh=()=>{label.textContent=verifying?tr("Click the selected mode indicator"):tr("● Recording · ")+steps.length+tr(" steps");done.disabled=preset&&(!steps.length||!["verify","range","choose"].includes(steps.at(-1).operation))};
+     overlay.append(label,verify,done,abort);overlay.dir=uiLang==="fa"?"rtl":"ltr";document.documentElement.append(overlay);refresh();
+     const add=(e,operation,extra={},role="action")=>{
        if(steps.length>=50||!safe(e)||overlay.contains(e)||e.closest("[data-webbridge-ui]")||!visible(e))return;
-       steps.push({operation,target:selectors(e,"action"),...extra});label.textContent=tr("● Recording · ")+steps.length+tr(" steps");
+       const target=selectors(e,role);
+       if(operation==="range"&&steps.at(-1)?.operation==="range"&&JSON.stringify(steps.at(-1).target.selectors)===JSON.stringify(target.selectors))steps.pop();
+       steps.push({operation,target,...extra});refresh();
      };
-     const click=e=>{if(!e.isTrusted)return;const t=e.target.closest("button,a,[role=button],select,input[type=checkbox],input[type=radio]");if(t&&!t.matches("select"))add(t,"click")};
-     const change=e=>{if(!e.isTrusted)return;if(e.target.matches("select"))add(e.target,"select");else if(e.target.matches("textarea,input[type=text],input:not([type]),input[type=search]"))add(e.target,"fill")};
-     const key=e=>{if(e.key==="Escape"){cleanup();reject(Error("Recording cancelled"));return}if(e.isTrusted&&["Enter","Tab","ArrowDown","ArrowUp"].includes(e.key))add(e.target,"key",{key:e.key})};
-     function cleanup(){clearTimeout(timer);overlay.remove();document.removeEventListener("click",click,true);document.removeEventListener("change",change,true);document.removeEventListener("keydown",key,true);cancel=null}
-     done.addEventListener("click",()=>{cleanup();resolve(steps)});
+     const range=e=>{const value=sliderValue(e);if(value!==null&&Number.isFinite(Number(value)))add(e,"range",{fixed_value:String(value)})};
+     const click=e=>{
+       if(!e.isTrusted||overlay.contains(e.target))return;
+       if(verifying){
+         e.preventDefault();e.stopImmediatePropagation();
+         const target=e.target.closest(optionSelector+','+sliderSelector)||e.target;
+         if(!safe(target)||!visible(target))return;
+         const attr=verifyAttrs.find(a=>target.hasAttribute(a))||"text",v=valueOf(target,attr);
+         if(!v||v.length>300){label.textContent=tr("Choose a visible selected-state indicator");return}
+         if(["aria-checked","aria-selected","aria-pressed"].includes(attr)&&v!=="true"){label.textContent=tr("Choose a visible selected-state indicator");return}
+         verifying=false;add(target,"verify",{check:attr,fixed_value:v});refresh();return;
+       }
+       if(e.target.closest(sliderSelector))return;
+       const t=e.target.closest(optionSelector);
+       if(t)add(t,"click",{},preset&&steps.length?"action_option":"action");
+     };
+     const change=e=>{if(!e.isTrusted)return;if(e.target.matches('input[type=range]'))range(e.target);else if(e.target.matches("select")){if(preset)add(e.target,"choose",{fixed_value:e.target.value});else add(e.target,"select")}else if(!preset&&e.target.matches("textarea,input[type=text],input:not([type]),input[type=search]"))add(e.target,"fill")};
+     const pointer=e=>{const target=e.target.closest('[role=slider]');if(target&&!verifying)setTimeout(()=>{if(overlay.isConnected)range(target)},120)};
+     const key=e=>{if(e.key==="Escape"){cleanup();reject(Error("Recording cancelled"));return}if(!e.isTrusted||verifying)return;if(e.target.matches(sliderSelector)){if(e.target.matches('[role=slider]'))setTimeout(()=>{if(overlay.isConnected)range(e.target)},120);return}if(!preset&&["Enter","Tab","ArrowDown","ArrowUp"].includes(e.key))add(e.target,"key",{key:e.key})};
+     function cleanup(){clearTimeout(timer);clearInterval(watch);overlay.remove();document.removeEventListener("click",click,true);document.removeEventListener("change",change,true);document.removeEventListener("pointerup",pointer,true);document.removeEventListener("keydown",key,true);window.removeEventListener("pagehide",leave);cancel=null}
+     function leave(){cleanup();reject(Error("Page changed. Capture again on the current page."))}
+     done.addEventListener("click",()=>{if(done.disabled)return;cleanup();resolve(steps)});
+     verify.addEventListener("click",()=>{verifying=!verifying;refresh()});
+     abort.addEventListener("click",()=>{cleanup();reject(Error("Recording cancelled"))});
      const timer=setTimeout(()=>{cleanup();reject(Error("Recording timed out"))},75000);
+     const watch=setInterval(()=>{if(location.href!==route||!overlay.isConnected)leave()},200);
      cancel=()=>{cleanup();reject(Error("Recording cancelled"))};
-     document.addEventListener("click",click,true);document.addEventListener("change",change,true);document.addEventListener("keydown",key,true);
+     document.addEventListener("click",click,true);document.addEventListener("change",change,true);document.addEventListener("pointerup",pointer,true);document.addEventListener("keydown",key,true);window.addEventListener("pagehide",leave,{once:true});
    });
  }
  async function workflow(args){
@@ -267,9 +346,36 @@
        let e;
        for(let n=0;n<30;n++){try{e=find(step.target);break}catch{await sleep(100)}}
        if(!e||!safe(e))throw Error("Action target missing or protected");
-       if(e.disabled||e.getAttribute("aria-disabled")==="true")throw Error("Action target disabled");
+       if(step.operation!=="verify"&&(e.disabled||e.getAttribute("aria-disabled")==="true"))throw Error("Action target disabled");
        e.scrollIntoView({block:"nearest"});
-       if(step.operation==="click")e.click();
+       if(step.operation==="verify"){
+         let matched=false;
+         for(let n=0;n<20;n++){if(aborted)throw Error("Workflow cancelled");try{e=find(step.target);if(valueOf(e,step.check)===step.fixed_value){matched=true;break}}catch{}await sleep(100)}
+         if(!matched)throw Error("Recorded selection could not be verified");
+       }else if(step.operation==="range"){
+         if(!e.matches(sliderSelector))throw Error("Invalid slider target");
+         const wanted=Number(step.fixed_value);
+         if(!Number.isFinite(wanted))throw Error("Invalid slider value");
+         if(e.matches('input[type=range]')){
+           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,String(wanted));
+           e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}));
+         }else{
+           // Accessible custom sliders often implement keyboard controls. Never assume a click selected the right value.
+           e.focus();const direction=Number(sliderValue(e))<wanted?"ArrowRight":"ArrowLeft";
+           for(let n=0;n<50&&Number(sliderValue(e))!==wanted;n++){
+             const prior=sliderValue(e);e.dispatchEvent(new KeyboardEvent("keydown",{key:direction,bubbles:true}));e.dispatchEvent(new KeyboardEvent("keyup",{key:direction,bubbles:true}));await sleep(70);
+             if(sliderValue(e)===prior)break;
+           }
+         }
+         await sleep(220);
+         e=find(step.target);
+         if(sliderValue(e)===null||Number(sliderValue(e))!==wanted)throw Error("Recorded slider value could not be verified");
+       }else if(step.operation==="choose"){
+         if(!e.matches("select")||![...e.options].some(o=>o.value===step.fixed_value&&!o.disabled))throw Error("Recorded option unavailable");
+         Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value").set.call(e,step.fixed_value);
+         e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}));await sleep(220);
+         if(find(step.target).value!==step.fixed_value)throw Error("Recorded selection could not be verified");
+       }else if(step.operation==="click")e.click();
        else if(step.operation==="fill"){
          if(!e.matches("textarea,input[type=text],input:not([type]),input[type=search]")&&!e.isContentEditable)throw Error("Invalid text target");
          if(e.isContentEditable)e.textContent=args.value;else{const proto=e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,"value").set.call(e,args.value)}
@@ -310,7 +416,7 @@
        else if(m.operation==="local_phase")work=Promise.resolve(phaseFor(m.data));
        else if(m.operation==="local_record"){
          const observed=phaseFor(m.data);
-         work=record().then(steps=>steps.map(step=>({...step,target:{...step.target,phase:m.data.captureScope==="auto"?observed:m.data.captureScope||"any"}})));
+         work=record(!!m.data.preset).then(steps=>steps.map(step=>({...step,target:{...step.target,phase:m.data.captureScope==="auto"?observed:m.data.captureScope||"any"}})));
        }
        else if(m.operation==="local_workflow")work=workflow(m.data);
        else throw Error("Unsupported Studio operation");
@@ -319,6 +425,7 @@
      return true;
    }
    if(m.type==='agent_cancel'){cancel?.();return}
+   if(m.type==='agent_stop_generation'){try{context=phaseFor(m.args);reply({result:stopGeneration(m.args)})}catch(e){reply({error:e.message})}return}
    if(m.type!=='agent_command')return;
    uiLang=m.language==="fa"?"fa":"en";
    context=m.args?.session?phaseFor(m.args):'any';

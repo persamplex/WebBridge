@@ -58,7 +58,13 @@ async function connect() {
       const p=studioPending.get(message.id);if(p){studioPending.delete(message.id);clearTimeout(p.timer);message.error?p.reject(Error(message.error)):p.resolve(message.result)}return;
     }
     if (message.type === "rpc") { void rpc(ws,message); return; }
-    if (message.type === "rpc_cancel") { const job=jobs.get(message.id); if(job){job.cancelled=true;if(job.tab)chrome.tabs.sendMessage(job.tab,{type:"agent_cancel"}).catch(()=>{});} return; }
+    if (message.type === "rpc_cancel") { const job=jobs.get(message.id); if(job){
+      job.cancelled=true;
+      if(job.tab)chrome.tabs.sendMessage(job.tab,{type:"agent_cancel"}).catch(()=>{});
+      if(message.stop_generation&&job.submitted&&job.chatArgs)job.stopTask=(async()=>{
+        try{const tab=await chrome.tabs.get(job.tab);if(new URL(tab.url).origin===job.origin)await chrome.tabs.sendMessage(job.tab,{type:"agent_stop_generation",args:job.chatArgs},{frameId:0})}catch{}
+      })();
+    } return; }
     if (message.type === "auth_ok") {
       attempt = 0;
       report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null});
@@ -175,9 +181,26 @@ async function rpc(ws,m){
   if(m.command==="reload"){await chrome.tabs.reload(prev);reply("rpc_result",{result:{status:"reloaded"}});return}
   if(!await chrome.permissions.contains({origins:[url.origin+"/*"]}))throw Error("Open extension on website and click Allow this website");
   if([...jobs.values()].some(j=>j.tab===prev))throw Error("Profile tab is busy");
+   if([...jobs.values()].some(j=>j.recovering&&j.origin===url.origin))throw Error("Website recovery is in progress");
   const job={tab:prev,ws,cancelled:false,origin:url.origin};jobs.set(m.id,job);
   if(m.command==="chat"){
-    const result=await runChat(job,m.args,reply);reply("rpc_result",{result});return;
+    job.chatArgs=m.args;
+    try{const result=await runChat(job,m.args,reply);reply("rpc_result",{result});return}
+    catch(e){
+      const config=m.args?.recovery;
+      const eligible=m.args?.allow_recovery&&config?.enabled&&!job.cancelled&&socket===job.ws&&
+       ((!job.submissionAttempted&&config.on_send_failure&&/Input not found|Input unavailable|Missing locator|Send control not found|Element not found/i.test(e.message))||
+       (job.submissionAttempted&&config.on_response_failure&&/No new assistant response|Response did not finish/i.test(e.message)));
+      // Explicit send failure is known to have happened before a click.
+      const sendFailure=m.args?.allow_recovery&&config?.enabled&&config.on_send_failure&&!job.cancelled&&!job.submitted&&/Send control not found or disabled/.test(e.message);
+      if(!eligible&&!sendFailure)throw e;
+      job.recovering=true;
+      reply("rpc_progress",{phase:"recovering",reasoning:"",stop:false});
+      try{
+        await recoverSite(job,m.args,config);
+      }catch(recoveryError){throw Error(e.message+" | Recovery failed: "+recoveryError.message)}
+      throw Error(e.message+" | Recovery completed. Request was not resent.");
+    }
   }
   if(m.command==="workflow"){const result=await runWorkflow(job,m.args);reply("rpc_result",{result});return}
   if(m.command==="start_session"){
@@ -189,7 +212,7 @@ async function rpc(ws,m){
   if(result?.error)throw Error(result.error);
   reply("rpc_result",{result:result.result});
  }catch(e){reply("rpc_error",{error:e.message||"Browser operation failed"})}
- finally{jobs.delete(m.id)}
+ finally{const job=jobs.get(m.id);if(job?.stopTask)await job.stopTask;jobs.delete(m.id)}
 }
 
 function studioRequest(operation,data={}){
@@ -354,17 +377,21 @@ async function agentCall(job,command,args,retry=true){
 }
 async function runChat(job,args,reply){
  const started=Date.now(),deadline=started+90000;
+ const noResponseMs=args.allow_recovery&&args.recovery?.enabled?Math.max(10000,Math.min(90000,(args.recovery.no_response_seconds||55)*1000)):55000;
  let baseline;
  // Wait for dynamic composer; preparation can be retried only before submission.
  while(Date.now()<started+10000){
    checkJob(job);try{baseline=await agentCall(job,"chat_prepare",args);break}catch(e){if(!/not found|Missing locator|Receiving end|message port|Input unavailable/i.test(e.message))throw e;await pause(250)}
  }
  if(!baseline)throw Error("Input not found on current page. Capture a Home or In-chat hint.");
+ job.submissionAttempted=true;
  try{await agentCall(job,"chat_submit",args,false)}catch(e){
    if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
    // The click may have navigated the document; never submit a second time.
  }
- let last="",changed=Date.now(),sawStop=false,lastError="";
+ job.submitted=true;
+ let last="",changed=Date.now(),sawStop=false,lastError="",reasoning="",progressKey="";
+ const oldReasoning=new Map();for(const r of baseline.reasoning||[])oldReasoning.set(r.text,(oldReasoning.get(r.text)||0)+1);
  const oldCounts=new Map();for(const r of baseline.responses)oldCounts.set(r.text,(oldCounts.get(r.text)||0)+1);
  while(Date.now()<deadline){
    checkJob(job);
@@ -387,7 +414,22 @@ async function runChat(job,args,reply){
      if(seen.get(r.text)>(oldCounts.get(r.text)||0))newRows.push(r.text);
    }
    const t=newRows.at(-1);
-   if(t&&t!==last){last=t;changed=Date.now();reply("rpc_delta",{text:t})}
+   // A rendered answer can be replaced, shortened, or temporarily removed.
+   // Send cumulative snapshots; the dashboard may replace previous text.
+   const next=t||"";
+   if(next!==last){last=next;changed=Date.now();reply("rpc_delta",{text:last})}
+   const seenReason=new Map(),oldReasonIds=new Map((baseline.reasoning||[]).map(r=>[r.id,r.text]));
+   const newReason=[];
+   for(const r of snap.reasoning||[]){
+     seenReason.set(r.text,(seenReason.get(r.text)||0)+1);
+     if(snap.doc===baseline.doc&&oldReasonIds.get(r.id)===r.text)continue;
+     if(seenReason.get(r.text)>(oldReasoning.get(r.text)||0))newReason.push(r.text);
+   }
+   if(newReason.length){const value=newReason.join("\n\n").slice(0,100000);if(value!==reasoning){reasoning=value;changed=Date.now()}}
+   const progress={reasoning:args.include_reasoning?reasoning:"",phase:snap.thinking?"thinking":last?"responding":snap.stop?"generating":"waiting",stop:!!snap.stop};
+   const key=JSON.stringify(progress);
+   if(key!==progressKey){progressKey=key;reply("rpc_progress",progress)}
+   if(snap.thinking)changed=Date.now();
    const stopping=!!snap.stop;sawStop=sawStop||stopping;
    const complete=!!snap.complete&&(snap.doc!==baseline.doc||snap.complete!==baseline.complete||sawStop&&!stopping);
    const quiet=Math.max(3000,Math.min(20000,(args.session?.quiet_seconds||6)*1000));
@@ -396,8 +438,8 @@ async function runChat(job,args,reply){
    const exactProbe=/^(PING-731|PONG-842)$/.test(args.validation_expected||"")&&last.trim()===args.validation_expected;
    const explicitDone=(complete||sawStop)&&!stopping;
    const waitMs=explicitDone?1400:exactProbe&&!args.session?.strict_completion&&!args.elements.stop&&!args.elements.completion?1500:quiet;
-   if(last&&!stopping&&(explicitDone||!args.session?.strict_completion)&&Date.now()-changed>waitMs)return last;
-   if(!last&&Date.now()-started>55000)throw Error("No new assistant response detected. Recapture the response container in In-chat view.");
+   if(last&&!snap.thinking&&!stopping&&(explicitDone||!args.session?.strict_completion)&&Date.now()-changed>waitMs)return last;
+   if(!last&&!snap.thinking&&!stopping&&Date.now()-started>noResponseMs)throw Error("No new assistant response detected. Recapture the response container in In-chat view.");
    await pause(250);
  }
  throw Error("Response did not finish in time. "+(lastError||(args.session?.strict_completion?"Required completion signal was not observed. Check Stop/Completion mapping.":"Check Stop/Completion mapping and response preview.")));
@@ -448,4 +490,37 @@ async function runWorkflow(job,args){
    const tab=await chrome.tabs.get(job.tab);if(tab.status==="loading")await waitForTab(job.tab);
  }
  return {status:"completed",steps:args.steps.length};
+}
+
+
+async function recoverSite(job,args,config){
+ checkJob(job);
+ if(!Array.isArray(config.steps)||!config.steps.length||config.steps.length>3||new Set(config.steps).size!==config.steps.length||config.steps.some(x=>!["reload","home","clear_site_data"].includes(x)))throw Error("Invalid recovery steps");
+ const tab=await chrome.tabs.get(job.tab),home=new URL(args.session?.home_url||job.origin+"/");
+ if(new URL(tab.url).origin!==job.origin||home.origin!==job.origin||home.username||home.password)throw Error("Recovery must stay on the approved website");
+ if(!await chrome.permissions.contains({origins:[job.origin+"/*"]}))throw Error("Website permission not granted");
+ if([...jobs.values()].some(j=>j!==job&&j.origin===job.origin))throw Error("Another operation is active on this website");
+ const cooldownKey="recovery_last_"+job.origin;
+ if(Date.now()-((await chrome.storage.session.get(cooldownKey))[cooldownKey]||0)<60000)throw Error("Recovery cooldown is active");
+ if(config.steps.includes("clear_site_data")){
+   if(tab.incognito)throw Error("Site data recovery is not available in incognito");
+   const key="recovery_allow_"+job.origin;
+   if(!(await storage.get(key))[key]||!await chrome.permissions.contains({permissions:["browsingData"]}))throw Error("Enable site-data recovery in the extension on this website first");
+ }
+ await chrome.storage.session.set({[cooldownKey]:Date.now()});
+ // If generation may still be running, attempt a positively identified Stop before navigation.
+ if(job.submissionAttempted){try{await chrome.tabs.sendMessage(job.tab,{type:"agent_stop_generation",args},{frameId:0})}catch{}}
+ for(const step of config.steps){
+   checkJob(job);
+   if(new URL((await chrome.tabs.get(job.tab)).url).origin!==job.origin)throw Error("Recovery navigation left the approved website");
+   if(step==="clear_site_data"){
+     // Session storage is tab-specific; persistent data is scoped by Chrome to the origin
+     // except cookies, which Chrome scopes to the registrable domain.
+     await chrome.scripting.executeScript({target:{tabId:job.tab},func:()=>{sessionStorage.clear();localStorage.clear()}});
+     await chrome.browsingData.remove({origins:[job.origin],since:0},{cookies:true,localStorage:true,indexedDB:true,cacheStorage:true,serviceWorkers:true});
+     checkJob(job);await chrome.tabs.update(job.tab,{url:home.href});await waitForTab(job.tab);
+   }else if(step==="home"){await chrome.tabs.update(job.tab,{url:home.href});await waitForTab(job.tab)}
+   else{await chrome.tabs.reload(job.tab);await waitForTab(job.tab)}
+ }
+ if(new URL((await chrome.tabs.get(job.tab)).url).origin!==job.origin)throw Error("Recovery navigation left the approved website");
 }

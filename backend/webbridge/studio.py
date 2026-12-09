@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from .automation import Locator, RecordedStep, SessionConfig, check_session, now
 
-ROLES={"input","send","response","stop","new_chat","completion","private_chat","private_indicator"}
+ROLES={"input","send","response","stop","new_chat","completion","private_chat","private_indicator","reasoning"}
 
 class Create(BaseModel):
     name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$")

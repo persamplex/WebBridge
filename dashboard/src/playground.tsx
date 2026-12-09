@@ -1,18 +1,20 @@
 import React,{useEffect,useRef,useState} from "react";
 import {t,lang,translateError} from "./i18n";
 
-type Model={name:string;status:string;client_id:string;url:string};
+type Model={name:string;status:string;client_id:string;url:string;workflows?:Record<string,{operation:string}[]>};
 type Client={id:string;status:string;name:string};
-type Turn={id:number;role:"user"|"assistant";text:string;state?:string};
+type Turn={id:number;role:"user"|"assistant";text:string;state?:string;reasoning?:string;phase?:string;stop?:boolean};
 type Timing={first:number|null;total:number|null;chunks:number};
 export function Playground({models,clients,initialModel,onModels}:{models:Model[];clients:Client[];initialModel:string;onModels:()=>void}){
  const ready=models.filter(m=>m.status==="ready");
- const [selected,setSelected]=useState(initialModel),[mode,setMode]=useState("configured"),[prompt,setPrompt]=useState(""),[turns,setTurns]=useState<Turn[]>([]),[busy,setBusy]=useState(false),[failure,setFailure]=useState(""),[timing,setTiming]=useState<Timing>({first:null,total:null,chunks:0});
+ const [selected,setSelected]=useState(initialModel),[mode,setMode]=useState("configured"),[effort,setEffort]=useState(""),[prompt,setPrompt]=useState(""),[turns,setTurns]=useState<Turn[]>([]),[busy,setBusy]=useState(false),[failure,setFailure]=useState(""),[timing,setTiming]=useState<Timing>({first:null,total:null,chunks:0});
  const controller=useRef<AbortController|null>(null),seq=useRef(0),end=useRef<HTMLDivElement>(null);
  const chosen=ready.find(m=>m.name===selected),online=clients.some(c=>c.id===chosen?.client_id&&c.status==="connected");
  useEffect(()=>{if(!busy&&!ready.some(m=>m.name===selected))setSelected(ready[0]?.name||"")},[models,selected,busy]);
  useEffect(()=>()=>{controller.current?.abort()},[]);
  useEffect(()=>{end.current?.scrollIntoView({block:"nearest"})},[turns]);
+ const efforts=Object.entries(chosen?.workflows||{}).filter(([name,steps])=>/^reasoning_(none|minimal|low|medium|high|xhigh)$/.test(name)&&steps.length&&["range","choose","verify"].includes(steps[steps.length-1].operation)).map(([name])=>name.slice(10));
+ useEffect(()=>{if(effort&&!efforts.includes(effort))setEffort("")},[selected,models,effort]);
  const fmt=(n:number|null)=>n===null?"—":(n/1000).toLocaleString(lang==="fa"?"fa-IR":"en-US",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+(lang==="fa"?t("seconds short"):"s");
  function update(id:number,patch:Partial<Turn>){setTurns(old=>old.map(x=>x.id===id?{...x,...patch}:x))}
  async function run(e:React.FormEvent){
@@ -23,7 +25,7 @@ export function Playground({models,clients,initialModel,onModels}:{models:Model[
    setTiming({first:null,total:null,chunks:0});
    const start=performance.now();let first:number|null=null,chunks=0,answer="",finished=false,done=false;
    try{
-     const response=await fetch("./api/playground/chat",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:chosen.name,messages:[{role:"user",content}],stream:true,webbridge:{new_chat:mode==="new",private_chat:mode==="private",history_mode:"append"}}),signal:abort.signal});
+     const response=await fetch("./api/playground/chat",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:chosen.name,...(effort?{reasoning_effort:effort}:{}),messages:[{role:"user",content}],stream:true,webbridge:{new_chat:mode==="new",private_chat:mode==="private",history_mode:"append"}}),signal:abort.signal});
      if(!response.ok){const j=await response.json();throw Error(typeof j.detail==="string"?j.detail:JSON.stringify(j.detail))}
      if(!response.body)throw Error("No response stream");
      const reader=response.body.getReader(),decoder=new TextDecoder();let buffer="";
@@ -32,6 +34,13 @@ export function Playground({models,clients,initialModel,onModels}:{models:Model[
        const data=line.slice(5).trim();if(data==="[DONE]"){done=true;return}
        const item=JSON.parse(data);
        if(item.error)throw Error(item.error.message||"Execution failed");
+       if(item.webbridge_progress){
+         const progress=item.webbridge_progress;
+         update(aid,{reasoning:progress.reasoning,phase:progress.phase,stop:progress.stop});return;
+       }
+       if(typeof item.webbridge_snapshot==="string"){
+         answer=item.webbridge_snapshot;if(answer&&first===null)first=performance.now()-start;chunks++;update(aid,{text:answer});setTiming({first,total:null,chunks});return;
+       }
        const choice=item.choices?.[0],text=choice?.delta?.content;
        if(typeof text==="string"&&text){if(first===null)first=performance.now()-start;chunks++;answer+=text;update(aid,{text:answer});setTiming({first,total:null,chunks})}
        if(choice?.finish_reason==="stop")finished=true;
@@ -41,16 +50,17 @@ export function Playground({models,clients,initialModel,onModels}:{models:Model[
      }finally{await reader.cancel().catch(()=>{});reader.releaseLock()}
      if(!done||!finished)throw Error("Response stream ended before completion");
      update(aid,{state:"complete"});
-   }catch(e){abort.abort();const cancelled=e instanceof Error&&e.name==="AbortError";setFailure(cancelled?t("Test stopped. Website generation may continue."):translateError(e));update(aid,{state:cancelled?"cancelled":"failed"})}
+   }catch(e){abort.abort();const cancelled=e instanceof Error&&e.name==="AbortError";setFailure(cancelled?t("Test stopped. WebBridge attempts to stop the website if a verified Stop control is available."):translateError(e));update(aid,{state:cancelled?"cancelled":"failed"})}
    finally{setTiming({first,total:performance.now()-start,chunks});controller.current=null;setBusy(false)}
  }
  return <div className="pg-layout">
    <section className="card pg-chat"><div className="pg-header"><div><span className="kicker">{t("LIVE MODEL TEST")}</span><h2>{t("Playground conversation")}</h2><p>{t("Messages go to the actual website through your connected browser.")}</p></div><button className="ghost small" disabled={busy||!turns.length} onClick={()=>{setTurns([]);setFailure("");setTiming({first:null,total:null,chunks:0})}}>{t("Clear view")}</button></div>
-     <div className="pg-transcript" aria-live="polite">{!turns.length?<div className="pg-empty"><div className="pg-emblem">⌘</div><h3>{t("Test your model")}</h3><p>{t("Select a ready model and send a message. The response will appear here as it is generated.")}</p><div className="pg-samples">{["Reply with exactly: PONG-842","Explain WebBridge in one sentence."].map((s,i)=><button className="ghost small" key={s} onClick={()=>setPrompt(s)}>{t(i===0?"Quick PONG test":"Short answer test")}</button>)}</div></div>:turns.map(turn=><div key={turn.id} className={"pg-turn "+turn.role}><div className="pg-turn-label">{t(turn.role==="user"?"You":"Assistant")}{turn.state==="running"&&<span className="pg-pulse"/>}</div><div className="pg-text" dir="auto">{turn.text|| (turn.state==="running"?t("Waiting for response…"):t("No response"))}</div>{turn.role==="assistant"&&turn.state!=="running"&&<small className="pg-state">{t(turn.state==="complete"?"Completed":turn.state==="cancelled"?"Cancelled":"Errors")}</small>}</div>)}<div ref={end}/></div>
+     <div className="pg-transcript" aria-live="polite">{!turns.length?<div className="pg-empty"><div className="pg-emblem">⌘</div><h3>{t("Test your model")}</h3><p>{t("Select a ready model and send a message. The response will appear here as it is generated.")}</p><div className="pg-samples">{["Reply with exactly: PONG-842","Explain WebBridge in one sentence."].map((s,i)=><button className="ghost small" key={s} onClick={()=>setPrompt(s)}>{t(i===0?"Quick PONG test":"Short answer test")}</button>)}</div></div>:turns.map(turn=><div key={turn.id} className={"pg-turn "+turn.role}><div className="pg-turn-label">{t(turn.role==="user"?"You":"Assistant")}{turn.state==="running"&&<span className="pg-pulse"/>}</div>{turn.role==="assistant"&&turn.reasoning&&<details className="pg-reasoning" open={turn.state==="running"||undefined}><summary>{t("Visible reasoning")}</summary><div dir="auto">{turn.reasoning}</div></details>}{turn.state==="running"&&<div className="pg-progress"><span className="pg-pulse"/>{t(turn.phase==="recovering"?"Recovering website…":turn.phase==="thinking"?"Thinking…":turn.phase==="responding"?"Generating answer…":turn.phase==="generating"?"Website generating…":"Waiting for response…")}{turn.stop&&<small>{t("Stop detected")}</small>}</div>}<div className="pg-text" dir="auto">{turn.text|| (turn.state==="running"?"":t("No response"))}</div>{turn.role==="assistant"&&turn.state!=="running"&&<small className="pg-state">{t(turn.state==="complete"?"Completed":turn.state==="cancelled"?"Cancelled":"Errors")}</small>}</div>)}<div ref={end}/></div>
      {failure&&<div className="pg-error" role="alert">{failure}</div>}
      <form className="pg-composer" onSubmit={run}><textarea aria-label={t("Test message")} placeholder={t("Write a message to test the model…")} dir="auto" value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit()}}}/><div className="pg-send"><span>{t("Enter to send · Shift+Enter for a new line")}</span>{busy?<button type="button" className="danger" onClick={()=>controller.current?.abort()}>■ {t("Stop test")}</button>:<button className="primary" disabled={!online||!prompt.trim()}>➤ {t("Send message")}</button>}</div></form>
    </section>
    <div className="pg-side"><section className="card"><h3>{t("Test configuration")}</h3><label htmlFor="pg-model">{t("Model")}</label><select id="pg-model" disabled={busy} value={selected} onChange={e=>{setSelected(e.target.value);setTurns([]);setFailure("");setTiming({first:null,total:null,chunks:0})}}><option value="">{t("Select model")}</option>{ready.map(m=><option key={m.name} value={m.name}>{m.name}</option>)}</select>{chosen&&<div className="pg-connection"><i className={online?"up":""}/>{t(online?"Connected":"Offline")}<small dir="ltr">{chosen.url}</small></div>}{!ready.length&&<p className="pg-note">{t("No ready models. Validate a model in Studio first.")} <button className="ghost small" onClick={onModels}>{t("Web models")}</button></p>}
+     <label htmlFor="pg-effort">{t("Reasoning effort")}</label><select id="pg-effort" disabled={busy} value={effort} onChange={e=>setEffort(e.target.value)}><option value="">{t("Website current setting")}</option>{efforts.map(level=><option key={level} value={level}>{t("Effort "+level)}</option>)}</select>{!efforts.length&&<p className="pg-note">{t("Record reasoning presets in Studio to enable this control.")}</p>}
      <label htmlFor="pg-mode">{t("Conversation mode")}</label><select id="pg-mode" disabled={busy} value={mode} onChange={e=>setMode(e.target.value)}><option value="configured">{t("Use model settings")}</option><option value="new">{t("New chat")}</option><option value="private">{t("Private chat")}</option></select><p className="pg-note">{t("Uses the existing administrator session. No API key is created. Clearing this view does not clear the website conversation.")}</p>
    </section><section className="card pg-metrics"><h3>{t("Response timing")}</h3><div><span>{t("First response text")}</span><strong>{fmt(timing.first)}</strong></div><div><span>{t("Total duration")}</span><strong>{fmt(timing.total)}</strong></div><div><span>{t("Stream chunks")}</span><strong>{timing.chunks.toLocaleString(lang==="fa"?"fa-IR":"en-US")}</strong></div><p className="pg-note">{t("Timing includes browser execution, network and completion detection.")}</p></section></div>
  </div>;

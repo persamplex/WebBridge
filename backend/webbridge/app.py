@@ -162,7 +162,7 @@ def create_app(settings: Settings | None = None):
             log.info("browser_connected client_id=%s", client_id)
             while True:
                 raw = await asyncio.wait_for(ws.receive_json(), 45)
-                if isinstance(raw,dict) and raw.get("type") in {"rpc_result","rpc_delta","rpc_error"}:
+                if isinstance(raw,dict) and raw.get("type") in {"rpc_result","rpc_delta","rpc_error","rpc_progress"}:
                     bridge.receive(client_id, connection, raw)
                     continue
                 if isinstance(raw,dict) and raw.get("type")=="studio_request":
