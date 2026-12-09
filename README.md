@@ -18,13 +18,13 @@ docker run -d --name webbridge --restart unless-stopped --env-file server.env -p
 
 Serve the container behind an HTTPS reverse proxy that strips the /webbridge prefix, passes the HTTPS scheme and supports WebSocket upgrades and unbuffered SSE. See deploy/nginx.example.conf. The image is configured for a /webbridge deployment. In local development, the original FastAPI/Vite workflow can be used without the prefix; set WEBBRIDGE_ALLOW_LOCAL_WS=true for loopback only.
 
-## Browser setup (v0.4)
+## Browser setup (v0.4.2)
 
 1. Open the dashboard and sign in with the fixed administrator password. Create a Browser client and copy its connection URL and one-time key.
 2. Download and extract the extension ZIP; enable Developer mode on chrome://extensions and Load unpacked. Reload the existing unpacked extension on upgrades to preserve its settings.
 3. Enter the server address and key in the compact extension popup. The displayed WS RTT is the measured application-layer ping/pong round trip; connection settings are collapsible.
 4. Visit the target website, log in manually, then open the extension and choose Allow & open studio. Alternatively, choose another website by URL in the popup. Permission is scoped to the selected origin.
-5. The floating, draggable Model Studio appears on the website. Create a model using the current tab, attach an existing model, or import a .webmodel file. Capture the input, send and response elements directly on that page.
+5. The floating, draggable Model Studio appears on the website in an isolated extension-origin frame. Site CSS and page keyboard handlers do not leak into its inputs. A pending launch survives the permission prompt closing the popup. Create a model using the current tab, attach an existing model, or import a .webmodel file. Capture the input, send and response elements directly on that page.
 6. Test each element; the located element is highlighted. Capture additional Hint groups as alternatives, test each independently, promote/reorder/remove them. Runtime tries primary selectors followed by ordered hints; positional selectors are only used when a capture has no semantic selector. Ambiguous interactive targets are rejected.
 7. Record and replay site-specific actions, then run two-message validation in Studio. Ready status is saved on the server. Use the web dashboard only for administration, model summaries, tab management, export and API keys.
 8. Generate a scoped API key under API keys. Use the displayed base URL plus /chat/completions.

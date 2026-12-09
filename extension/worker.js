@@ -2,6 +2,10 @@ let socket, timer, reconnectTimer, attempt = 0, generation = 0;
 const jobs = new Map();
 const studioPending=new Map();
 const studioTabs=new Set();
+const pendingLaunches=new Map();
+const launchRunning=new Set();
+let draining=false,drainAgain=false;
+const frameReady=new Set();
 let pingTimer,pingFlight;
 let state = {status: "offline", clientName: "", tabCount: 0, pingMs:null,clientId:null};
 const storage = chrome.storage.local;
@@ -68,6 +72,7 @@ async function connect() {
       clearInterval(timer);
       timer = setInterval(heartbeat, 15000);
       await heartbeat();
+      void drainLaunches();
     }
   };
   ws.onclose = async (event) => {
@@ -89,6 +94,10 @@ async function connect() {
 }
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return;
+  if(message.type==="studio_frame"){
+    if(!sender.url?.startsWith(chrome.runtime.getURL("studio.html")+"?")||!sender.tab?.id||sender.frameId===0){reply({error:"Unauthorized Studio frame"});return}
+    studioFrame(sender,message).then(result=>reply({result}),e=>reply({error:e.message}));return true;
+  }
   if (!sender.url?.startsWith(chrome.runtime.getURL(""))) {
     if(message.type==="studio"&&sender.tab?.id&&sender.frameId===0){
       studioFromTab(sender,message).then(result=>reply({result}),e=>reply({error:e.message}));return true;
@@ -105,16 +114,28 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       attempt = 0; await connect();
     } else if (message.type === "disconnect") {
       await storage.set({enabled:false}); stop(); report("offline",{clientName:"",tabCount:0,error:"",pingMs:null,clientId:null});
+    } else if(message.type==="prepare_studio"){
+      const u=new URL(message.url);
+      if(!["https:","http:"].includes(u.protocol)||u.username||u.password||!message.id)throw Error("Invalid website");
+      if(state.status!=="connected")throw Error("Connect to WebBridge first");
+      if(message.tabId!==null){
+        const tab=await chrome.tabs.get(message.tabId);
+        if(new URL(tab.url).origin!==u.origin)throw Error("Website changed");
+      }
+      const intent={id:message.id,url:u.href,tabId:message.tabId,expires:Date.now()+120000};
+      pendingLaunches.set(intent.id,intent);
+      await chrome.storage.session.set({["launch_"+intent.id]:intent});
+      void drainLaunches();setTimeout(()=>void drainLaunches(),700);setTimeout(()=>void drainLaunches(),2500);
+      return {state,queued:true};
+    } else if(message.type==="finish_studio"){
+      if(!message.granted){pendingLaunches.delete(message.id);await chrome.storage.session.remove("launch_"+message.id)}
+      else void drainLaunches();
     } else if(message.type==="open_studio"){
       await launchStudio(message.tabId);
     } else if(message.type==="open_website_studio"){
       const u=new URL(message.url);
       if(!["https:","http:"].includes(u.protocol)||u.username||u.password||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Website permission required");
-      if(state.status!=="connected")throw Error("Connect to WebBridge first");
-      const tab=await chrome.tabs.create({url:u.href,active:true});
-      await waitForTab(tab.id);
-      if(new URL((await chrome.tabs.get(tab.id)).url).origin!==u.origin)throw Error("Website redirected to another origin. Open the extension after login.");
-      await launchStudio(tab.id);
+      const tab=await chrome.tabs.create({url:u.href,active:true});await waitForTab(tab.id);await launchStudio(tab.id);
     } else if (message.type === "settings") {
       const {address,key,draftAddress,draftKey} = await storage.get(["address","key","draftAddress","draftKey"]); return {state,address:draftAddress??address,key:draftKey??key};
     } else if (message.type === "draft") {
@@ -125,7 +146,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   return true;
 });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === "reconnect" && !socket && !reconnectTimer) connect();
+  if (alarm.name === "reconnect"){if(!socket&&!reconnectTimer)connect();void drainLaunches()}
 });
 chrome.alarms.create("reconnect", {periodInMinutes: 1});
 connect();
@@ -201,14 +222,74 @@ async function studioFromTab(sender,m){
  if([...jobs.values()].some(j=>j.tab===tabId))throw Error("Tab is busy");
  return studioRequest(m.operation,data);
 }
+async function studioFrame(sender,m){
+ const tabId=sender.tab.id, tab=await chrome.tabs.get(tabId),u=new URL(tab.url);
+ const frameURL=new URL(sender.url), expected=new URL(frameURL.searchParams.get("site"));
+ if(!studioTabs.has(tabId)||expected.origin!==u.origin||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Studio is not authorized on this tab");
+ const data=m.data||{};
+ if(["frame_ready","visibility","resize","move","close"].includes(m.operation)){
+   if(m.operation==="frame_ready")frameReady.add(tabId);
+   if(m.operation==="resize"&&(!Number.isFinite(data.height)||data.height<0))throw Error("Invalid frame height");
+   if(m.operation==="move"&&(!Number.isFinite(data.dx)||!Number.isFinite(data.dy)))throw Error("Invalid frame position");
+   return chrome.tabs.sendMessage(tabId,{type:"studio_host",operation:m.operation,data},{frameId:0});
+ }
+ if(["local_capture","local_test","local_record","local_workflow"].includes(m.operation)){
+   if([...jobs.values()].some(j=>j.tab===tabId))throw Error("Browser operation in progress");
+   const hiding=["local_capture","local_record"].includes(m.operation);
+   if(hiding)await chrome.tabs.sendMessage(tabId,{type:"studio_host",operation:"visibility",data:{visible:false}},{frameId:0});
+   try{
+     const result=await chrome.tabs.sendMessage(tabId,{type:"studio_local",operation:m.operation,data},{frameId:0});
+     if(result?.error)throw Error(result.error);
+     return result?.result;
+   }finally{
+     if(hiding)await chrome.tabs.sendMessage(tabId,{type:"studio_host",operation:"visibility",data:{visible:true}},{frameId:0}).catch(()=>{});
+   }
+ }
+ return studioFromTab({...sender,url:tab.url},{operation:m.operation,data});
+}
 async function launchStudio(tabId){
  const tab=await chrome.tabs.get(tabId),u=new URL(tab.url);
  if(!["https:","http:"].includes(u.protocol)||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Grant this website access first");
  if(state.status!=="connected")throw Error("Connect to WebBridge first");
  studioTabs.add(tab.id);
  await chrome.scripting.executeScript({target:{tabId:tab.id},files:["agent.js","studio.js"]});
- await chrome.tabs.sendMessage(tab.id,{type:"studio_show"});
+ const deadline=Date.now()+6000;
+ while(Date.now()<deadline){
+   if(frameReady.has(tabId)){await chrome.action.setBadgeText({tabId,text:""});return}
+   await new Promise(r=>setTimeout(r,150));
+ }
+ throw Error("Studio did not load. Refresh the website and open it again; its security policy may block embedded panels.");
 }
+async function drainLaunches(){
+ if(draining){drainAgain=true;return}
+ draining=true;
+ try{
+   do{
+     drainAgain=false;
+     const stored=await chrome.storage.session.get(null);
+     for(const [key,value] of Object.entries(stored))if(key.startsWith("launch_")&&!pendingLaunches.has(value.id))pendingLaunches.set(value.id,value);
+     for(const intent of [...pendingLaunches.values()]){
+       if(launchRunning.has(intent.id))continue;
+       if(intent.expires<Date.now()){pendingLaunches.delete(intent.id);await chrome.storage.session.remove("launch_"+intent.id);continue}
+       if(state.status!=="connected")continue;
+       launchRunning.add(intent.id);
+       try{
+         const u=new URL(intent.url);
+         if(!await chrome.permissions.contains({origins:[u.origin+"/*"]}))continue;
+         // Single drain loop prevents duplicate tabs even when events arrive together.
+         if(!pendingLaunches.has(intent.id))continue;
+         pendingLaunches.delete(intent.id);await chrome.storage.session.remove("launch_"+intent.id);
+         let tabId=intent.tabId;
+         if(tabId===null){const tab=await chrome.tabs.create({url:u.href,active:true});tabId=tab.id;await waitForTab(tabId)}
+         if(new URL((await chrome.tabs.get(tabId)).url).origin!==u.origin)throw Error("Website redirected. Open the extension on the new page.");
+         await launchStudio(tabId);report(state.status,{error:""});
+       }catch(e){report(state.status,{error:e.message});if(intent.tabId!==null)await chrome.action.setBadgeText({tabId:intent.tabId,text:"!"}).catch(()=>{})}
+       finally{launchRunning.delete(intent.id)}
+     }
+   }while(drainAgain)
+ }finally{draining=false}
+}
+chrome.permissions.onAdded.addListener(()=>{void drainLaunches();setTimeout(()=>void drainLaunches(),500)});
 async function waitForTab(tabId){
  if((await chrome.tabs.get(tabId)).status==="complete")return;
  await new Promise((resolve,reject)=>{
@@ -220,8 +301,10 @@ async function waitForTab(tabId){
  });
 }
 chrome.tabs.onRemoved.addListener(async id=>{
- studioTabs.delete(id);
+ studioTabs.delete(id);frameReady.delete(id);
  const bindings=await chrome.storage.session.get(null);
  const stale=Object.entries(bindings).filter(([k,v])=>k.startsWith("profile_")&&v===id).map(([k])=>k);
  if(stale.length)await chrome.storage.session.remove(stale);
 });
+
+chrome.tabs.onUpdated.addListener((id,change)=>{if(change.status==="loading"){frameReady.delete(id);studioTabs.delete(id)}});

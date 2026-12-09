@@ -3,6 +3,7 @@ WORKDIR /src
 COPY dashboard/package.json ./
 RUN npm install --no-audit --no-fund
 COPY dashboard/ ./
+COPY extension/icons/icon128.png ./public/webbridge-icon.png
 RUN npm run build
 FROM python:3.13-slim
 WORKDIR /app

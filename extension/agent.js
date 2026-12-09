@@ -177,6 +177,19 @@
  globalThis.__wbTools={capture,testLocator,record,workflow,health,busy:()=>!!cancel,cancel:()=>cancel?.()};
  chrome.runtime.onMessage.addListener((m,s,reply)=>{
    if(s.id!==chrome.runtime.id)return;
+   if(m.type==="studio_local"){
+     if(cancel){reply({error:"Tab is busy"});return}
+     let work;
+     try{
+       if(m.operation==="local_capture")work=capture(m.data.role);
+       else if(m.operation==="local_test")work=Promise.resolve(testLocator(m.data.locator,m.data.index,m.data.highlight));
+       else if(m.operation==="local_record")work=record();
+       else if(m.operation==="local_workflow")work=workflow(m.data);
+       else throw Error("Unsupported Studio operation");
+       Promise.resolve(work).then(result=>reply({result}),e=>reply({error:e.message}));
+     }catch(e){reply({error:e.message})}
+     return true;
+   }
    if(m.type==='agent_cancel'){cancel?.();return}
    if(m.type!=='agent_command')return;
    if(cancel){reply({error:'Tab is busy'});return}

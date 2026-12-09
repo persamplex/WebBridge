@@ -1,5 +1,5 @@
 const el=id=>document.getElementById(id);
-let dirty=false,first=true,activeTab=null,siteOrigin=null,connected=false;
+let dirty=false,first=true,activeTab=null,siteOrigin=null,activeURL=null,connected=false,launching=false;
 function render(s){
  connected=s.status==="connected";
  el("status").className="badge "+s.status;
@@ -25,9 +25,30 @@ el("connect").onclick=async()=>{el("error").textContent="";if(!el("key").value.t
 el("disconnect").onclick=()=>send({type:"disconnect"});
 chrome.runtime.onMessage.addListener(m=>{if(m.type==="state"){const was=connected;render(m.state);if(!was&&connected)el("connection").hidden=true}});
 send({type:"settings"}).then(r=>{if(!dirty){el("address").value=r?.address||globalThis.WEBBRIDGE_DEFAULT_SERVER;el("key").value=r?.key||"";updatePanel()}if(!r)el("connection").hidden=false});
-async function site(){try{const [tab]=await chrome.tabs.query({active:true,currentWindow:true});const u=new URL(tab.url);if(!["http:","https:"].includes(u.protocol))throw Error();activeTab=tab.id;siteOrigin=u.origin+"/*";el("site").textContent=u.hostname;const granted=await chrome.permissions.contains({origins:[siteOrigin]});el("access").textContent=granted?"Access granted":"Permission required";el("access").classList.toggle("granted",granted);el("allow").firstChild.textContent=granted?"Open model studio ":"Allow & open studio ";el("allow").disabled=!connected}catch{el("site").textContent="Open a website first";el("allow").disabled=true;siteOrigin=null}}
-el("allow").onclick=async()=>{el("error").textContent="";try{if(!siteOrigin||!connected)throw Error("Connect and select a website first");const granted=await chrome.permissions.request({origins:[siteOrigin]});if(!granted)throw Error("Website permission not granted");const result=await send({type:"open_studio",tabId:activeTab});if(result){window.close()}else await site()}catch(e){el("error").textContent=e.message}};
+async function site(){try{const [tab]=await chrome.tabs.query({active:true,currentWindow:true});const u=new URL(tab.url);if(!["http:","https:"].includes(u.protocol))throw Error();activeTab=tab.id;activeURL=u.href;siteOrigin=u.origin+"/*";el("site").textContent=u.hostname;const granted=await chrome.permissions.contains({origins:[siteOrigin]});el("access").textContent=granted?"Access granted":"Permission required";el("access").classList.toggle("granted",granted);el("allow").firstChild.textContent=granted?"Open model studio ":"Allow & open studio ";el("allow").disabled=!connected}catch{el("site").textContent="Open a website first";el("allow").disabled=true;siteOrigin=null}}
+async function startStudio(url,tabId){
+ if(launching)return;
+ launching=true;el("error").textContent="";
+ const id=crypto.randomUUID(),origin=new URL(url).origin+"/*";
+ try{
+   if(!connected)throw Error("Connect to WebBridge first");
+   // Ask the worker to retain the launch intent before opening the native permission prompt.
+   // Both calls start in the original click gesture; popup may be destroyed by Chrome.
+   const prepare=chrome.runtime.sendMessage({type:"prepare_studio",id,url,tabId});
+   const permission=chrome.permissions.request({origins:[origin]});
+   const [r,granted]=await Promise.all([prepare,permission]);
+   if(r?.error)throw Error(r.error);
+   await chrome.runtime.sendMessage({type:"finish_studio",id,granted});
+   if(!granted)throw Error("Website permission not granted");
+   el("allow").firstChild.textContent="Opening Studio… ";
+   el("error").textContent="Permission granted. Opening the builder on your website.";
+   window.close();
+ }catch(e){el("error").textContent=e.message;launching=false;await site()}
+}
+el("allow").onclick=()=>{if(siteOrigin&&activeURL)void startStudio(activeURL,activeTab)};
+
 el("choose").onclick=()=>{el("choosebox").hidden=!el("choosebox").hidden;if(!el("choosebox").hidden)el("website").focus()};
-el("openSite").onclick=async()=>{el("error").textContent="";try{const u=new URL(el("website").value.trim());if(!["https:","http:"].includes(u.protocol)||u.username||u.password)throw Error("Enter a valid HTTP(S) website URL.");if(!connected)throw Error("Connect first");const granted=await chrome.permissions.request({origins:[u.origin+"/*"]});if(!granted)throw Error("Website permission not granted");el("openSite").disabled=true;const r=await send({type:"open_website_studio",url:u.href});if(r)window.close()}catch(e){el("error").textContent=e.message}finally{el("openSite").disabled=!connected}};
+el("openSite").onclick=()=>{try{const u=new URL(el("website").value.trim());if(!["https:","http:"].includes(u.protocol)||u.username||u.password)throw Error("Enter a valid HTTP(S) website URL.");void startStudio(u.href,null)}catch(e){el("error").textContent=e.message}};
+
 
 site();
