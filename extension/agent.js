@@ -4,27 +4,36 @@
  let cancel = null;
  const sleep = ms => new Promise(r=>setTimeout(r,ms));
  const safe = e => e && !e.closest('input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete*=cc-]');
- const visible=e=>safe(e)&&e.getClientRects().length>0;
+ const visible=e=>safe(e)&&e.isConnected&&e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden],[aria-hidden=true]');
+ const docId=crypto.randomUUID(),ids=new WeakMap();let seq=0,context='any';
+ const control='button,a,input,textarea,select,[role=button],[role=menuitem],[role=combobox],[contenteditable=true]';
  const esc=CSS.escape;
  function selectors(e,role){
    const out=[];
-   if(e.id) out.push('#'+esc(e.id));
-   for(const a of ['data-testid','data-test','aria-label','placeholder','name','role']){
+   if(e.id&&role!=='response') out.push('#'+esc(e.id));
+   for(const a of ['data-message-author-role','data-author-role','data-role','data-testid','data-test','aria-label','placeholder','name','role']){
      const v=e.getAttribute(a);
      if(v && v.length<150) out.push(e.localName+'['+a+'="'+v.replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"]');
    }
    const classes=[...e.classList].filter(x=>x.length<80&&!/^(active|selected|hover|focus)/.test(x)).slice(0,3);
    if(classes.length) out.push(e.localName+classes.map(c=>'.'+esc(c)).join(''));
-   if(role==='response'&&classes.length){const cls=e.localName+classes.map(c=>'.'+esc(c)).join('');out.unshift(cls);}
+   if(role==='response'){
+     const scope=e.closest('[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"]');
+     if(scope&&scope!==e){for(const a of ['data-message-author-role','data-author-role','data-role'])if(scope.getAttribute(a)==='assistant'){const base='['+a+'="assistant"]';if(classes.length)out.unshift(base+' '+e.localName+classes.map(c=>'.'+esc(c)).join(''));else out.unshift(base+' '+e.localName);}}
+     if(e.matches('[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"]'))out.unshift(...out.filter(x=>x.includes('assistant')));
+     if(classes.length){const cls=e.localName+classes.map(c=>'.'+esc(c)).join('');if(!scope)out.unshift(cls);}
+     if(!out.length&&e.id&&!/[0-9a-f]{6,}/i.test(e.id))out.push('#'+esc(e.id));
+   }
    let path=[],p=e;
    while(p&&p!==document.body){let tag=p.localName;let n=1,q=p;while(q.previousElementSibling){q=q.previousElementSibling;if(q.localName===tag)n++}path.unshift(tag+':nth-of-type('+n+')');p=p.parentElement}
-   out.push('body > '+path.join(' > '));
-   return {selectors:[...new Set(out)].filter(s=>{try{return [...document.querySelectorAll(s)].includes(e)}catch{return false}}),tag:e.localName,role};
+   if(role!=='response')out.push('body > '+path.join(' > '));
+   return {selectors:[...new Set(out)].filter(s=>{try{return [...document.querySelectorAll(s)].includes(e)}catch{return false}}),tag:e.localName,role,...(role==='private_indicator'&&e.innerText?.trim()?{expected_text:e.innerText.trim().replace(/\s+/g,' ').slice(0,300)}:{})};
  }
  function roleMatch(e,role){
    if(!visible(e)||e.closest('[data-webbridge-ui]'))return false;
    if(role==="input")return e.matches('textarea,input[type=text],input:not([type]),input[type=search]')||e.isContentEditable;
-   if(["send","stop","new_chat"].includes(role))return e.matches('button,[role=button],a,input[type=button],input[type=submit]')||!!e.closest('button,[role=button],a,input[type=button],input[type=submit]');
+   if(["send","stop","new_chat","private_chat"].includes(role))return e.matches('button,[role=button],a,input[type=button],input[type=submit]')||!!e.closest('button,[role=button],a,input[type=button],input[type=submit]');
+   if(role==="response")return !e.closest(control)&&!e.matches('html,body,main,nav,header,footer,[role=log]')&&!e.closest('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid*="user-message"]')&&!e.querySelector('textarea,[contenteditable=true],input[type=text]')&&!!(e.innerText||e.textContent||"").trim();
    return true;
  }
  function resolve(loc,multiple=false,only=null){
@@ -34,12 +43,13 @@
    for(let i=0;i<groups.length;i++){
      if(only!==null&&i!==only)continue;
      const group=groups[i];
+     if(only===null&&context!=="any"&&group.phase&&group.phase!=="any"&&group.phase!==context)continue;
      let candidates=group.selectors;
      const semantic=candidates.filter(s=>!s.startsWith('body > '));
      if(semantic.length)candidates=semantic;
      for(const selector of candidates){
        let matches;
-       try{matches=[...document.querySelectorAll(selector)].filter(e=>roleMatch(e,loc.role)&&(!group.tag||e.localName===group.tag))}catch{continue}
+       try{matches=[...document.querySelectorAll(selector)].filter(e=>roleMatch(e,loc.role)&&(!group.tag||e.localName===group.tag)&&(!group.expected_text||(e.innerText||e.textContent||"").trim().replace(/\s+/g," ")===group.expected_text))}catch{continue}
        if(multiple&&matches.length)return {matches,selector,index:i};
        if(matches.length===1)return {matches,selector,index:i};
        if(matches.length>1)ambiguous=true;
@@ -51,33 +61,103 @@
  function testLocator(loc,only=null,highlight=true){
    const result=resolve(loc,loc.role==="response",only);
    const target=result.matches.at(-1);
-   if(!highlight)return {index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true"};
+   if(!highlight)return {index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,preview:loc.role==="response"?responseText(target).slice(0,200):"",disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true"};
    target.scrollIntoView({block:"nearest",behavior:"smooth"});
    const box=document.createElement("div");box.dataset.webbridgeUi="highlight";
    box.style.cssText="position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #65e4c6;border-radius:6px;box-shadow:0 0 0 5px #65e4c633,0 0 25px #65e4c688;transition:opacity .25s";
    document.documentElement.append(box);
    const refresh=()=>{const r=target.getBoundingClientRect();Object.assign(box.style,{left:r.left+"px",top:r.top+"px",width:r.width+"px",height:r.height+"px"})};
    refresh();const timer=setInterval(refresh,50);setTimeout(()=>{clearInterval(timer);box.style.opacity="0";setTimeout(()=>box.remove(),250)},1600);
-   return {index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true"};
+   return {index:result.index,selector:result.selector,count:result.matches.length,tag:target.localName,preview:loc.role==="response"?responseText(target).slice(0,200):"",disabled:!!target.disabled||target.getAttribute("aria-disabled")==="true"};
  }
  function capture(role){
    return new Promise((resolve,reject)=>{
-     let selected=null;
-     const box=document.createElement('div'), label=document.createElement('div');
+     let selected=null,hovered=null,level=0,route=location.href;
+     const box=document.createElement('div'), label=document.createElement('div'), abort=document.createElement('button'), accept=document.createElement('button');
      box.dataset.webbridgeUi='capture';label.dataset.webbridgeUi='capture';
-     box.style.cssText='transition:all 70ms ease-out;position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #53e6c6;background:#53e6c620;border-radius:4px;box-shadow:0 0 0 3px #10182850';
-     label.style.cssText='position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#111b2c;color:#fff;padding:14px 20px;font:600 14px system-ui;border:1px solid #53e6c6;border-radius:12px;pointer-events:none;box-shadow:0 8px 40px #0005';
-     label.textContent='WebBridge · Select '+role.replace('_',' ')+' · Esc to cancel';
+     box.style.cssText='all:initial;transition:all 70ms ease-out;position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #53e6c6;background:#53e6c620;border-radius:4px;box-shadow:0 0 0 3px #10182850';
+     label.style.cssText='all:initial;position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#111b2c;color:#fff;padding:12px 16px;font:600 13px system-ui;border:1px solid #53e6c6;border-radius:12px;box-shadow:0 8px 40px #0005';
+     const hint=document.createElement('span');hint.textContent='WebBridge · Select '+role.replace('_',' ')+' · Esc to cancel';
+     abort.textContent='Cancel';abort.style.cssText='margin-left:10px;padding:5px 8px;background:#25384b;color:white;border:1px solid #53667c;border-radius:5px;font:12px system-ui;cursor:pointer';accept.textContent='Select highlighted';accept.style.cssText='margin-left:10px;padding:5px 8px;background:#65e4c6;color:#102e28;border:0;border-radius:5px;font:600 12px system-ui;cursor:pointer';label.append(hint,accept,abort);
      document.documentElement.append(box,label);
-     const pick=e=>["send","stop","new_chat"].includes(role)?(e.closest('button,[role=button],a,input[type=button],input[type=submit]')||e):role==="input"?(e.closest('textarea,input,[contenteditable=true],[contenteditable=plaintext-only]')||e):e;
-     function move(e){selected=pick(e.target);if(!roleMatch(selected,role))return;let r=selected.getBoundingClientRect();Object.assign(box.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'})}
-     function cleanup(){clearTimeout(timer);box.remove();label.remove();document.removeEventListener('pointermove',move,true);document.removeEventListener('click',click,true);document.removeEventListener('keydown',key,true);cancel=null}
-     function click(e){e.preventDefault();e.stopImmediatePropagation();const target=pick(e.target);if(!roleMatch(target,role)){return}const result=selectors(target,role);cleanup();resolve(result)}
-     function key(e){if(e.key==='Escape'){e.preventDefault();cleanup();reject(Error('Capture cancelled'))}}
-     const timer=setTimeout(()=>{cleanup();reject(Error('Capture timed out'))},75000);
-     cancel=()=>{cleanup();reject(Error('Capture cancelled'))};
-     document.addEventListener('pointermove',move,true);document.addEventListener('click',click,true);document.addEventListener('keydown',key,true);
+     const pick=e=>["send","stop","new_chat","private_chat"].includes(role)?(e.closest(control)||e):role==="input"?(e.closest('textarea,input,[contenteditable=true],[contenteditable=plaintext-only]')||e):role==="response"?(e.closest('[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"],.markdown,.prose,[data-testid*="assistant"]')||e):e;
+     function draw(e){selected=e;if(!roleMatch(e,role)){box.style.opacity='0';hint.textContent=role==='response'?'Select response text, not a control · Esc to cancel':'Select a compatible element · Esc to cancel';return}box.style.opacity='1';const r=e.getBoundingClientRect();Object.assign(box.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});hint.textContent='WebBridge · Select '+role.replace('_',' ')+' · Esc to cancel'+(role==='response'?' · ↑ parent / ↓ child':'')}
+     function move(e){if(e.target.closest('[data-webbridge-ui]'))return;if(e.target!==hovered){hovered=e.target;level=0;draw(pick(hovered))}}
+     function cleanup(){clearTimeout(timer);clearInterval(watch);box.remove();label.remove();window.removeEventListener('pointermove',move,true);window.removeEventListener('click',click,true);window.removeEventListener('keydown',key,true);window.removeEventListener('pagehide',leave);cancel=null}
+     function fail(msg){cleanup();reject(Error(msg))}
+     function leave(){fail('Page changed. Capture again on the current page.')}
+     function choose(target){if(!target||!roleMatch(target,role)){hint.textContent='Hover a compatible element first';return}const result=selectors(target,role);if(!result.selectors.length){hint.textContent='No reusable selector. Press ↑ to choose a stable response container.';return}cleanup();resolve(result)}
+     function click(e){if(e.target===abort){e.preventDefault();e.stopImmediatePropagation();fail('Capture cancelled');return}if(e.target===accept){e.preventDefault();e.stopImmediatePropagation();choose(selected);return}if(e.target.closest('[data-webbridge-ui]'))return;e.preventDefault();e.stopImmediatePropagation();choose(hovered===e.target&&selected?selected:pick(e.target))}
+     function key(e){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();fail('Capture cancelled')}else if(e.key==='Enter'&&selected){e.preventDefault();e.stopImmediatePropagation();choose(selected)}else if(role==='response'&&hovered&&['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();e.stopImmediatePropagation();level=Math.max(0,level+(e.key==='ArrowUp'?1:-1));let t=pick(hovered);for(let n=0;n<level&&t.parentElement;n++)t=t.parentElement;draw(t)}}
+     const timer=setTimeout(()=>fail('Capture timed out'),45000);
+     const watch=setInterval(()=>{if(location.href!==route||!box.isConnected)leave()},200);
+     cancel=()=>fail('Capture cancelled');
+     window.addEventListener('pointermove',move,true);window.addEventListener('click',click,true);window.addEventListener('keydown',key,true);window.addEventListener('pagehide',leave,{once:true});
    });
+ }
+ function responseText(e){
+   const clone=e.cloneNode(true);
+   clone.querySelectorAll('button,[role=button],script,style,svg,[aria-hidden=true],[data-webbridge-ui]').forEach(x=>x.remove());
+   // innerText on the real node preserves line breaks; clone removes controls.
+   if(!e.querySelector('button,[role=button],svg,[aria-hidden=true]'))return (e.innerText||e.textContent||'').trim();
+   const parts=[];
+   function walk(n){if(n.nodeType===Node.TEXT_NODE){parts.push(n.textContent);return}if(n.nodeType!==Node.ELEMENT_NODE)return;const block=/^(P|DIV|LI|PRE|H[1-6]|BLOCKQUOTE|BR|TR)$/.test(n.tagName);if(block)parts.push('\n');n.childNodes.forEach(walk);if(block)parts.push('\n')}
+   walk(clone);return parts.join('').replace(/\n{3,}/g,'\n\n').trim();
+ }
+ function phaseFor(args){
+   let home;try{home=new URL(args.session?.home_url||location.origin)}catch{return 'any'}
+   if(location.pathname.replace(/\/$/,'')!==home.pathname.replace(/\/$/,''))return 'chat';
+   const old=context;context='any';let found=false;
+   try{found=!!resolve(args.elements?.response,true).matches.length}catch{}finally{context=old}
+   if(found)return 'chat';
+   // Some SPAs keep the same URL. Distinct, explicitly scoped composers provide additional state evidence.
+   const before=context;context='any';
+   try{
+     const evidence={home:0,chat:0};
+     for(const loc of [args.elements?.input,args.elements?.send]){
+       if(!loc)continue;
+       [loc,...(loc.hints||[])].forEach((g,i)=>{if(g.phase==='home'||g.phase==='chat'){try{resolve(loc,false,i);evidence[g.phase]++}catch{}}});
+     }
+     if(evidence.chat>0&&evidence.home===0)return 'chat';
+   }finally{context=before}
+   return 'home';
+ }
+ function snapshot(args){
+   context=phaseFor(args);
+   let matches=[];const loc=args.elements.response;
+   // Collect all valid response alternatives, not only the first matching old node.
+   if(loc)for(let i=0;i<1+(loc.hints||[]).length;i++){
+     const g=i?loc.hints[i-1]:loc;
+     if(g.phase&&g.phase!=='any'&&g.phase!==context)continue;
+     try{matches.push(...resolve(loc,true,i).matches)}catch{}
+   }
+   matches=[...new Set(matches)].filter(e=>!matches.some(x=>x!==e&&x.contains(e))).sort((a,b)=>a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1);
+   const responses=matches.slice(-100).map(e=>{if(!ids.has(e))ids.set(e,++seq);return {id:ids.get(e),text:responseText(e).slice(0,500000)}}).filter(x=>x.text);
+   function marker(role){try{const e=find(args.elements[role]);if(role==='stop'&&(e.disabled||e.getAttribute('aria-disabled')==='true'))return null;if(!ids.has(e))ids.set(e,++seq);return String(ids.get(e))}catch{return null}}
+   return {doc:docId,phase:context,responses,stop:marker('stop'),complete:marker('completion'),url:location.href};
+ }
+ async function prepare(args){
+   context=phaseFor(args);
+   const baseline=snapshot(args),input=find(args.elements.input);
+   if(baseline.stop)throw Error('Website is still generating. Wait or stop it before sending another message.');
+   if(input.disabled||input.readOnly)throw Error('Input unavailable');
+   input.focus();
+   if(input.isContentEditable){input.textContent=args.prompt;input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:args.prompt}))}
+   else{const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(input,args.prompt);input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}))}
+   return baseline;
+ }
+ async function submit(args){
+   for(let i=0;i<35;i++){
+     context=phaseFor(args);let e;
+     try{e=find(args.elements.send)}catch{}
+     if(e&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'){
+       const timer=setTimeout(()=>{cancel=null;if(e.isConnected)e.click()},30);
+       cancel=()=>{clearTimeout(timer);cancel=null};
+       return {submitted:true}
+     }
+     await sleep(100);
+   }
+   throw Error('Send control not found or disabled on current page');
  }
  async function chat(args,id){
    const elements=args.elements, input=find(elements.input), send=find(elements.send);
@@ -178,11 +258,13 @@
  chrome.runtime.onMessage.addListener((m,s,reply)=>{
    if(s.id!==chrome.runtime.id)return;
    if(m.type==="studio_local"){
+     context=m.data?.session?phaseFor(m.data):m.data?.phase||"any";
      if(cancel){reply({error:"Tab is busy"});return}
      let work;
      try{
        if(m.operation==="local_capture")work=capture(m.data.role);
        else if(m.operation==="local_test")work=Promise.resolve(testLocator(m.data.locator,m.data.index,m.data.highlight));
+       else if(m.operation==="local_phase")work=Promise.resolve(phaseFor(m.data));
        else if(m.operation==="local_record")work=record();
        else if(m.operation==="local_workflow")work=workflow(m.data);
        else throw Error("Unsupported Studio operation");
@@ -192,8 +274,9 @@
    }
    if(m.type==='agent_cancel'){cancel?.();return}
    if(m.type!=='agent_command')return;
-   if(cancel){reply({error:'Tab is busy'});return}
-   const task=m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));
+   context=m.args?.session?phaseFor(m.args):'any';
+   if(cancel&&m.command!=='chat_snapshot'){reply({error:'Tab is busy'});return}
+   const task=m.command==='chat_prepare'?prepare(m.args):m.command==='chat_submit'?submit(m.args):m.command==='chat_snapshot'?Promise.resolve(snapshot(m.args)):m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));
    task.then(result=>reply({result}),e=>reply({error:e.message}));return true;
  });
 })();

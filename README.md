@@ -18,7 +18,7 @@ docker run -d --name webbridge --restart unless-stopped --env-file server.env -p
 
 Serve the container behind an HTTPS reverse proxy that strips the /webbridge prefix, passes the HTTPS scheme and supports WebSocket upgrades and unbuffered SSE. See deploy/nginx.example.conf. The image is configured for a /webbridge deployment. In local development, the original FastAPI/Vite workflow can be used without the prefix; set WEBBRIDGE_ALLOW_LOCAL_WS=true for loopback only.
 
-## Browser setup (v0.4.2)
+## Browser setup (v0.5.0)
 
 1. Open the dashboard and sign in with the fixed administrator password. Create a Browser client and copy its connection URL and one-time key.
 2. Download and extract the extension ZIP; enable Developer mode on chrome://extensions and Load unpacked. Reload the existing unpacked extension on upgrades to preserve its settings.
@@ -28,6 +28,16 @@ Serve the container behind an HTTPS reverse proxy that strips the /webbridge pre
 6. Test each element; the located element is highlighted. Capture additional Hint groups as alternatives, test each independently, promote/reorder/remove them. Runtime tries primary selectors followed by ordered hints; positional selectors are only used when a capture has no semantic selector. Ambiguous interactive targets are rejected.
 7. Record and replay site-specific actions, then run two-message validation in Studio. Ready status is saved on the server. Use the web dashboard only for administration, model summaries, tab management, export and API keys.
 8. Generate a scoped API key under API keys. Use the displayed base URL plus /chat/completions.
+
+### Page-aware models and conversation lifecycle
+
+- In Studio, set the actual empty-conversation Home URL (same origin). Capture each element with Any page, Home or In chat scope. Capture alternate selectors on the other page as hints, not by replacing a valid primary. Use the on-page response preview and parent/child selection (arrow keys) to check the complete assistant text. Buttons and known user-message containers are rejected for the response role.
+- A configured Home URL, visible response and distinct scoped composer locators distinguish home and chat states. Sites with indistinguishable states on an unchanged URL should use Any page or explicit distinct locators. SPA route changes cancel capture cleanly; Studio restores on same-origin document navigation. Cross-origin navigation requires a new user authorization.
+- Fresh-chat strategy: keep current conversation, navigate to the configured Home URL, run the captured New chat control/action, or use the site's private-chat control/action. Private mode never silently falls back to normal chat. Capture the optional private-mode indicator (text matched) to verify the site's visible mode. This is not a guarantee of how the website stores conversations.
+- Enable Start fresh for every API request if desired. Per-request overrides: `"webbridge":{"new_chat":true}` or `"webbridge":{"private_chat":true}`. Otherwise the current conversation is retained. Validation starts using the configured strategy, then sends two consecutive test messages.
+- Generation is monitored from the worker using before/after response snapshots rather than a single page-bound request. The worker tracks new and remounted messages across same-origin navigation, removes UI controls from response text, and never retries a potentially submitted message. Stop/Completion markers are preferred; configurable quiet time is a heuristic. Enable Require Stop / Completion signal to fail closed when no explicit completion is observed. Cancel frees the model and UI but does not guarantee stopping generation on the website. Do not retry until the site is idle.
+- Existing models retain their locators; review response previews and recapture any incorrect selectors before validation. Recording an individual action across a full navigation may be interrupted; record distinct steps/actions on the relevant page. Nonstandard editors, iframes, shadow-DOM content, site-specific private modes and arbitrary sites remain compatibility limits.
+
 
 ```sh
 curl -N https://YOUR_HOST/webbridge/v1/chat/completions \

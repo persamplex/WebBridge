@@ -30,6 +30,12 @@ def create_app(settings: Settings | None = None):
 
     @asynccontextmanager
     async def lifespan(app):
+        # A process restart cannot resume a website submission. Clear stale validation locks.
+        for model in await bridge.models():
+            if model.get("status")=="validating":
+                model["status"]="error";model.pop("validation_stage",None)
+                model.setdefault("validation",[]).append({"expected":"Interrupted","passed":False,"error":"Server restarted. Check the website before running validation again."})
+                await bridge.save(model)
         yield
         for client_id in list(registry.items):
             await registry.close(client_id, 1001)

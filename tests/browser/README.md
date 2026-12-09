@@ -1,0 +1,5 @@
+# Opt-in browser regression test
+
+Run navigation_smoke.py against a dedicated test server and isolated full Chromium profile with Playwright installed. Load a test-only copy of the extension with localhost origin permission and the Studio host shadow root switched to open for Playwright. Expose CDP on loopback only. The fixture uses localhost:8765; the browser and script must share that loopback network. Set WEBBRIDGE_TEST_BASE_URL, WEBBRIDGE_ADMIN_TOKEN, WEBBRIDGE_TEST_EXTENSION_ID and optionally WEBBRIDGE_TEST_CDP / WEBBRIDGE_TEST_SCREENSHOT. The test creates temporary nav-smoke-* models and Navigation smoke test clients/keys; remove those records after the test in the dedicated environment. Never use your personal browser profile for this test.
+
+Coverage: capture cancellation after SPA route changes, home/chat hints, rejecting controls for response, text preview, home reset, full document navigation during validation, dynamic/remounted messages, private control and indicator, new chat button and cancellation.

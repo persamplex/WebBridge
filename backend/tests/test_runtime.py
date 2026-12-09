@@ -72,14 +72,20 @@ def test_browser_studio_ownership_hints_and_ping(tmp_path):
                 assert result["type"]=="studio_result"
                 return result
             m=studio("create",{"name":"new-model","url":"https://example.com/","tab_id":4})["result"]
-            locator={"role":"input","tag":"textarea","selectors":["#primary"],"hints":[{"tag":"textarea","selectors":["#alternate"]}]}
+            locator={"role":"input","tag":"textarea","selectors":["#primary"],"hints":[{"tag":"textarea","selectors":["#alternate"],"phase":"chat"}],"phase":"home"}
             data={"name":m["name"],"version":m["version"],"role":"input","locator":locator}
             saved=studio("element",data)["result"]
             assert saved["elements"]["input"]["hints"][0]["selectors"]==["#alternate"]
             assert saved["version"]==m["version"]+1
             assert "changed" in studio("element",data)["error"]
             exported=c.get("/api/models/new-model/export",headers=admin).json()
-            assert exported["elements"]["input"]["hints"]==locator["hints"]
+            assert exported["elements"]["input"]["hints"][0]["selectors"]==locator["hints"][0]["selectors"]
+            assert exported["elements"]["input"]["hints"][0]["phase"]=="chat"
+            invalid=studio("session",{"name":m["name"],"version":saved["version"],"session":{"home_url":"https://other.example/","strategy":"home"}})
+            assert "Home URL" in invalid["error"]
+            configured=studio("session",{"name":m["name"],"version":saved["version"],"session":{"home_url":"https://example.com/","strategy":"home","quiet_seconds":4}})
+            assert configured["result"]["session"]["strategy"]=="home"
+            assert configured["result"]["elements"]["input"]["phase"]=="home"
         with c.websocket_connect("wss://testserver/ws/browser",headers=origin) as ws2:
             ws2.send_json({"type":"auth","key":two["key"]})
             assert ws2.receive_json()["type"]=="auth_ok"

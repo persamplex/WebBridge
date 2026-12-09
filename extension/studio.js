@@ -12,16 +12,16 @@
  const set=(k,v)=>host.style.setProperty(k,v,"important");
  const show=()=>{closed=false;set("display","block")};
  const hide=()=>set("display","none");
- const clamp=()=>{const r=host.getBoundingClientRect();if(r.right>innerWidth){set("left","auto");set("right","12px")}if(r.top>innerHeight-48)set("top","12px")};
+ const clamp=()=>{const r=host.getBoundingClientRect();if(r.right>innerWidth){set("left","auto");set("right","12px")}if(r.bottom>innerHeight)set("top",Math.max(0,innerHeight-r.height-12)+"px")};
  window.addEventListener("resize",clamp);
  chrome.runtime.onMessage.addListener((m,s,reply)=>{
    if(s.id!==chrome.runtime.id||m.type!=="studio_host")return;
    if(m.operation==="visibility"){if(!closed)m.data.visible?show():hide()}
    else if(m.operation==="close"){closed=true;hide()}
    else if(m.operation==="frame_ready"){ready=true;show()}
-   else if(m.operation==="resize"){set("height",Math.max(48,Math.min(innerHeight-32,m.data.height))+"px")}
+   else if(m.operation==="resize"){set("height",Math.max(48,Math.min(innerHeight-32,m.data.height))+"px");clamp()}
    else if(m.operation==="move"){
-     const r=host.getBoundingClientRect();set("right","auto");set("left",Math.max(0,Math.min(innerWidth-r.width,r.left+m.data.dx))+"px");set("top",Math.max(0,Math.min(innerHeight-48,r.top+m.data.dy))+"px");
+     const r=host.getBoundingClientRect();set("right","auto");set("left",Math.max(0,Math.min(innerWidth-r.width,r.left+m.data.dx))+"px");set("top",Math.max(0,Math.min(Math.max(0,innerHeight-r.height),r.top+m.data.dy))+"px");
    }
    reply({ok:true});
  });

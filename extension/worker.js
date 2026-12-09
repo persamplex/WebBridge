@@ -2,6 +2,8 @@ let socket, timer, reconnectTimer, attempt = 0, generation = 0;
 const jobs = new Map();
 const studioPending=new Map();
 const studioTabs=new Set();
+const studioOrigins=new Map();
+const restoring=new Set();
 const pendingLaunches=new Map();
 const launchRunning=new Set();
 let draining=false,drainAgain=false;
@@ -56,7 +58,7 @@ async function connect() {
       const p=studioPending.get(message.id);if(p){studioPending.delete(message.id);clearTimeout(p.timer);message.error?p.reject(Error(message.error)):p.resolve(message.result)}return;
     }
     if (message.type === "rpc") { void rpc(ws,message); return; }
-    if (message.type === "rpc_cancel") { const job=jobs.get(message.id); if(job?.tab) chrome.tabs.sendMessage(job.tab,{type:"agent_cancel"}).catch(()=>{}); return; }
+    if (message.type === "rpc_cancel") { const job=jobs.get(message.id); if(job){job.cancelled=true;if(job.tab)chrome.tabs.sendMessage(job.tab,{type:"agent_cancel"}).catch(()=>{});} return; }
     if (message.type === "auth_ok") {
       attempt = 0;
       report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null});
@@ -78,7 +80,7 @@ async function connect() {
   ws.onclose = async (event) => {
     if (socket !== ws) return;
     socket = undefined;
-    for(const job of jobs.values()) if(job.tab) chrome.tabs.sendMessage(job.tab,{type:"agent_cancel"}).catch(()=>{});
+    for(const job of jobs.values()){job.cancelled=true;if(job.tab)chrome.tabs.sendMessage(job.tab,{type:"agent_cancel"}).catch(()=>{});}
     clearInterval(timer);clearInterval(pingTimer);pingFlight=null;
     for(const p of studioPending.values()){clearTimeout(p.timer);p.reject(Error("Server disconnected"))}studioPending.clear();
     if ([4001, 4003].includes(event.code)) {
@@ -165,7 +167,7 @@ async function rpc(ws,m){
     await chrome.storage.session.set({[key]:tab.id});
     reply("rpc_result",{result:{tab_id:tab.id}});return;
   }
-  if(!["capture","chat","record","workflow","health","close","reload"].includes(m.command))throw Error("Unsupported command");
+  if(!["capture","chat","record","workflow","health","close","reload","start_session"].includes(m.command))throw Error("Unsupported command");
   if(!prev)throw Error("Profile tab missing; reopen it in dashboard");
   const tab=await chrome.tabs.get(prev);
   if(new URL(tab.url).origin!==url.origin)throw Error("Profile navigated outside configured website");
@@ -173,7 +175,14 @@ async function rpc(ws,m){
   if(m.command==="reload"){await chrome.tabs.reload(prev);reply("rpc_result",{result:{status:"reloaded"}});return}
   if(!await chrome.permissions.contains({origins:[url.origin+"/*"]}))throw Error("Open extension on website and click Allow this website");
   if([...jobs.values()].some(j=>j.tab===prev))throw Error("Profile tab is busy");
-  jobs.set(m.id,{tab:prev,ws});
+  const job={tab:prev,ws,cancelled:false,origin:url.origin};jobs.set(m.id,job);
+  if(m.command==="chat"){
+    const result=await runChat(job,m.args,reply);reply("rpc_result",{result});return;
+  }
+  if(m.command==="workflow"){const result=await runWorkflow(job,m.args);reply("rpc_result",{result});return}
+  if(m.command==="start_session"){
+    const result=await startSession(job,m.args);reply("rpc_result",{result});return;
+  }
   if(["capture","record"].includes(m.command))await chrome.tabs.update(prev,{active:true});
   await chrome.scripting.executeScript({target:{tabId:prev},files:["agent.js"]});
   const result=await chrome.tabs.sendMessage(prev,{type:"agent_command",id:m.id,command:m.command,args:m.args});
@@ -187,7 +196,7 @@ function studioRequest(operation,data={}){
  if(state.status!=="connected"||!socket||socket.readyState!==WebSocket.OPEN)return Promise.reject(Error("WebBridge is offline"));
  const id=crypto.randomUUID();
  return new Promise((resolve,reject)=>{
-  const timer=setTimeout(()=>{studioPending.delete(id);reject(Error("Server response timed out"))},operation==="validate"?240000:20000);
+  const timer=setTimeout(()=>{studioPending.delete(id);reject(Error("Server response timed out"))},operation==="validate"?270000:20000);
   studioPending.set(id,{resolve,reject,timer});
   try{socket.send(JSON.stringify({type:"studio_request",id,operation,data}))}catch(e){clearTimeout(timer);studioPending.delete(id);reject(e)}
  });
@@ -195,7 +204,7 @@ function studioRequest(operation,data={}){
 async function studioFromTab(sender,m){
  const tabId=sender.tab.id, tab=await chrome.tabs.get(tabId),u=new URL(tab.url);
  if(!studioTabs.has(tabId)||new URL(sender.url).origin!==u.origin||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Studio is not authorized on this tab");
- if(!["list","create","import","bind","element","workflow","validate"].includes(m.operation))throw Error("Unsupported studio operation");
+ if(!["list","create","import","bind","element","workflow","validate","session","cancel_validation"].includes(m.operation))throw Error("Unsupported studio operation");
  const data=m.data||{};
  if(m.operation==="list"){
    const bindings=await chrome.storage.session.get(null);
@@ -219,7 +228,7 @@ async function studioFromTab(sender,m){
    const result=await studioRequest("bind",{name:model.name,tab_id:tabId});await chrome.storage.session.set({[key]:tabId});return result;
  }
  if((await chrome.storage.session.get(key))[key]!==tabId)throw Error("Attach this tab to the model first");
- if([...jobs.values()].some(j=>j.tab===tabId))throw Error("Tab is busy");
+ if(m.operation!=="cancel_validation"&&[...jobs.values()].some(j=>j.tab===tabId))throw Error("Tab is busy");
  return studioRequest(m.operation,data);
 }
 async function studioFrame(sender,m){
@@ -227,13 +236,15 @@ async function studioFrame(sender,m){
  const frameURL=new URL(sender.url), expected=new URL(frameURL.searchParams.get("site"));
  if(!studioTabs.has(tabId)||expected.origin!==u.origin||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Studio is not authorized on this tab");
  const data=m.data||{};
+ if(m.operation==="current_page")return {url:tab.url,busy:[...jobs.values()].some(j=>j.tab===tabId)};
  if(["frame_ready","visibility","resize","move","close"].includes(m.operation)){
    if(m.operation==="frame_ready")frameReady.add(tabId);
+   if(m.operation==="close"){studioOrigins.delete(tabId);await chrome.storage.session.remove("studio_"+tabId)}
    if(m.operation==="resize"&&(!Number.isFinite(data.height)||data.height<0))throw Error("Invalid frame height");
    if(m.operation==="move"&&(!Number.isFinite(data.dx)||!Number.isFinite(data.dy)))throw Error("Invalid frame position");
    return chrome.tabs.sendMessage(tabId,{type:"studio_host",operation:m.operation,data},{frameId:0});
  }
- if(["local_capture","local_test","local_record","local_workflow"].includes(m.operation)){
+ if(["local_capture","local_test","local_record","local_workflow","local_phase"].includes(m.operation)){
    if([...jobs.values()].some(j=>j.tab===tabId))throw Error("Browser operation in progress");
    const hiding=["local_capture","local_record"].includes(m.operation);
    if(hiding)await chrome.tabs.sendMessage(tabId,{type:"studio_host",operation:"visibility",data:{visible:false}},{frameId:0});
@@ -251,7 +262,7 @@ async function launchStudio(tabId){
  const tab=await chrome.tabs.get(tabId),u=new URL(tab.url);
  if(!["https:","http:"].includes(u.protocol)||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Grant this website access first");
  if(state.status!=="connected")throw Error("Connect to WebBridge first");
- studioTabs.add(tab.id);
+ studioTabs.add(tab.id);studioOrigins.set(tab.id,u.origin);await chrome.storage.session.set({["studio_"+tab.id]:u.origin});
  await chrome.scripting.executeScript({target:{tabId:tab.id},files:["agent.js","studio.js"]});
  const deadline=Date.now()+6000;
  while(Date.now()<deadline){
@@ -301,10 +312,135 @@ async function waitForTab(tabId){
  });
 }
 chrome.tabs.onRemoved.addListener(async id=>{
- studioTabs.delete(id);frameReady.delete(id);
+ studioTabs.delete(id);frameReady.delete(id);studioOrigins.delete(id);await chrome.storage.session.remove("studio_"+id);
  const bindings=await chrome.storage.session.get(null);
  const stale=Object.entries(bindings).filter(([k,v])=>k.startsWith("profile_")&&v===id).map(([k])=>k);
  if(stale.length)await chrome.storage.session.remove(stale);
 });
 
-chrome.tabs.onUpdated.addListener((id,change)=>{if(change.status==="loading"){frameReady.delete(id);studioTabs.delete(id)}});
+chrome.tabs.onUpdated.addListener((id,change)=>{
+ if(change.url||change.status==="complete")void maintainStudio(id,change);
+});
+async function maintainStudio(id,change){
+ const expected=studioOrigins.get(id)||(await chrome.storage.session.get("studio_"+id))["studio_"+id];
+ if(!expected)return;
+ try{
+   const tab=await chrome.tabs.get(id);
+   if(new URL(tab.url).origin!==expected){studioTabs.delete(id);frameReady.delete(id);studioOrigins.delete(id);await chrome.storage.session.remove("studio_"+id);return}
+   // A history.pushState is not a new document. Keep the existing frame authorized.
+   const probe=await chrome.tabs.sendMessage(id,{type:"studio_host",operation:"probe",data:{}},{frameId:0}).catch(()=>null);
+   if(probe?.ok){studioTabs.add(id);return}
+   if(tab.status!=="complete"||restoring.has(id)||state.status!=="connected")return;
+   restoring.add(id);frameReady.delete(id);
+   try{await launchStudio(id)}finally{restoring.delete(id)}
+ }catch(e){report(state.status,{error:e.message})}
+}
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+function checkJob(job){if(job.cancelled||socket!==job.ws)throw Error("Operation cancelled; website generation may continue")}
+async function agentCall(job,command,args,retry=true){
+ checkJob(job);
+ const tab=await chrome.tabs.get(job.tab);
+ if(new URL(tab.url).origin!==job.origin)throw Error("Website navigated outside the approved origin");
+ const send=()=>chrome.tabs.sendMessage(job.tab,{type:"agent_command",command,args},{frameId:0});
+ let r;
+ try{r=await send()}catch(e){
+   if(!retry)throw e;
+   await chrome.scripting.executeScript({target:{tabId:job.tab},files:["agent.js"]});
+   r=await send();
+ }
+ if(!r)throw Error("Website did not respond");
+ if(r.error)throw Error(r.error);
+ return r.result;
+}
+async function runChat(job,args,reply){
+ const started=Date.now(),deadline=started+90000;
+ let baseline;
+ // Wait for dynamic composer; preparation can be retried only before submission.
+ while(Date.now()<started+10000){
+   checkJob(job);try{baseline=await agentCall(job,"chat_prepare",args);break}catch(e){if(!/not found|Missing locator|Receiving end|message port|Input unavailable/i.test(e.message))throw e;await pause(250)}
+ }
+ if(!baseline)throw Error("Input not found on current page. Capture a Home or In-chat hint.");
+ try{await agentCall(job,"chat_submit",args,false)}catch(e){
+   if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
+   // The click may have navigated the document; never submit a second time.
+ }
+ let last="",changed=Date.now(),sawStop=false,lastError="";
+ const oldCounts=new Map();for(const r of baseline.responses)oldCounts.set(r.text,(oldCounts.get(r.text)||0)+1);
+ while(Date.now()<deadline){
+   checkJob(job);
+   let snap;try{snap=await agentCall(job,"chat_snapshot",args)}catch(e){
+     if(/outside the approved origin|cancelled/i.test(e.message))throw e;
+     lastError=e.message;await pause(300);continue
+   }
+   const seen=new Map(),oldIds=new Map(baseline.responses.map(r=>[r.id,r.text]));
+   const newRows=[];
+   for(const r of snap.responses){
+     seen.set(r.text,(seen.get(r.text)||0)+1);
+     const prior=snap.doc===baseline.doc?oldIds.get(r.id):undefined;
+     // New DOM identity alone is insufficient: frameworks often remount all old messages.
+     if(prior===r.text)continue;
+     if(prior!==undefined){
+       if(r.text.startsWith(prior)&&r.text.length>prior.length)newRows.push(r.text.slice(prior.length).trimStart());
+       else if(snap.responses.length===1&&r.text!==prior)newRows.push(r.text);
+       continue;
+     }
+     if(seen.get(r.text)>(oldCounts.get(r.text)||0))newRows.push(r.text);
+   }
+   const t=newRows.at(-1);
+   if(t&&t!==last){last=t;changed=Date.now();reply("rpc_delta",{text:t})}
+   const stopping=!!snap.stop;sawStop=sawStop||stopping;
+   const complete=!!snap.complete&&(snap.doc!==baseline.doc||snap.complete!==baseline.complete||sawStop&&!stopping);
+   const quiet=Math.max(3000,Math.min(20000,(args.session?.quiet_seconds||6)*1000));
+   if(last&&!stopping&&(complete||sawStop||!args.session?.strict_completion)&&Date.now()-changed> (complete||sawStop?1400:quiet))return last;
+   if(!last&&Date.now()-started>55000)throw Error("No new assistant response detected. Recapture the response container in In-chat view.");
+   await pause(250);
+ }
+ throw Error("Response did not finish in time. "+(lastError||(args.session?.strict_completion?"Required completion signal was not observed. Check Stop/Completion mapping.":"Check Stop/Completion mapping and response preview.")));
+}
+async function startSession(job,args){
+ const url=new URL(args.home_url);
+ if(url.origin!==job.origin||url.username||url.password)throw Error("Home URL must stay on the model website");
+ if(args.strategy==="home"){
+   await chrome.tabs.update(job.tab,{url:url.href});await waitForTab(job.tab);
+ }else{
+   const role=args.strategy==="private"?"private_chat":"new_chat";
+   const steps=args.workflows?.[role]||(args.elements?.[role]?[{operation:"click",target:args.elements[role]}]:null);
+   if(!steps)throw Error("Configure "+role+" first");
+   // Private chat may only be exposed on the home page. Navigate there only when a configured home-scoped control requires it.
+   if(steps[0]?.target?.phase==="home"&&new URL((await chrome.tabs.get(job.tab)).url).pathname!==url.pathname){
+     await chrome.tabs.update(job.tab,{url:url.href});await waitForTab(job.tab);
+   }
+   await runWorkflow(job,{steps,value:"",session:args.session,elements:args.elements});
+   await pause(500);await waitForTab(job.tab);
+ }
+ checkJob(job);
+ // A successful click is not proof of a new or private conversation. Require a composer and no previous assistant messages.
+ for(let i=0;i<35;i++){
+   try{const snap=await agentCall(job,"chat_snapshot",args);const h=await agentCall(job,"health",{elements:args.elements,session:args.session});
+     if(h.elements.input==="available"&&snap.responses.length===0&&(args.strategy!=="home"||new URL(snap.url).pathname===url.pathname)){
+       if(args.strategy==="private"&&args.elements.private_indicator&&h.elements.private_indicator!=="available"){await pause(300);continue}
+       return {status:"opened",strategy:args.strategy,private_indicator_verified:args.strategy==="private"&&!!args.elements.private_indicator};
+     }
+   }catch(e){if(/outside the approved origin|cancelled/i.test(e.message))throw e}
+   await pause(300);
+ }
+ throw Error("Could not verify an empty conversation after "+args.strategy+". No message was sent.");
+}
+
+
+async function runWorkflow(job,args){
+ if(!Array.isArray(args.steps)||args.steps.length>50)throw Error("Invalid workflow");
+ for(const step of args.steps){
+   checkJob(job);
+   const before=await agentCall(job,"chat_snapshot",args);
+   try{await agentCall(job,"workflow",{...args,steps:[step]},false)}catch(e){
+     if(step.operation!=="click"||!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
+     let changed=false;
+     for(let i=0;i<20;i++){await pause(250);try{const after=await agentCall(job,"chat_snapshot",args);if(after.doc!==before.doc||after.url!==before.url){changed=true;break}}catch{}}
+     if(!changed)throw Error("Action interrupted; click outcome uncertain. No retry performed.");
+   }
+   await pause(250);
+   const tab=await chrome.tabs.get(job.tab);if(tab.status==="loading")await waitForTab(job.tab);
+ }
+ return {status:"completed",steps:args.steps.length};
+}

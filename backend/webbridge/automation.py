@@ -21,7 +21,7 @@ class ModelInput(BaseModel):
     url: str = Field(max_length=2048)
 
 class CaptureInput(BaseModel):
-    role: str = Field(pattern=r"^(input|send|response|stop|new_chat|completion)$")
+    role: str = Field(pattern=r"^(input|send|response|stop|new_chat|completion|private_chat|private_indicator)$")
 
 class ApiKeyInput(BaseModel):
     name: str = Field(min_length=1,max_length=120)
@@ -31,6 +31,8 @@ class LocatorHint(BaseModel):
     model_config=ConfigDict(extra="forbid")
     selectors: list[str] = Field(min_length=1,max_length=12)
     tag: str = Field(max_length=60)
+    phase: str = Field(default="any",pattern=r"^(any|home|chat)$")
+    expected_text: str | None = Field(default=None,max_length=300)
     @field_validator("selectors")
     @classmethod
     def bounded(cls,v):
@@ -41,6 +43,8 @@ class Locator(BaseModel):
     model_config=ConfigDict(extra="forbid")
     selectors: list[str] = Field(min_length=1,max_length=12)
     tag: str = Field(max_length=60)
+    phase: str = Field(default="any",pattern=r"^(any|home|chat)$")
+    expected_text: str | None = Field(default=None,max_length=300)
     role: str = Field(max_length=60)
     hints: list[LocatorHint] = Field(default_factory=list,max_length=8)
     @field_validator("selectors")
@@ -66,10 +70,26 @@ class RecordedStep(BaseModel):
         if self.operation=="scroll":item["direction"]=1 if (self.direction or 1)>0 else -1
         return item
 
+class SessionConfig(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    home_url: str = Field(max_length=2048)
+    strategy: str = Field(default="current",pattern=r"^(current|home|button|private)$")
+    fresh_each_request: bool = False
+    quiet_seconds: int = Field(default=6,ge=3,le=20)
+    strict_completion: bool = False
+
+def check_session(config,model_url):
+    u=urlsplit(config.home_url);base=urlsplit(model_url)
+    if u.scheme not in {"http","https"} or not u.hostname or u.username or u.password or (u.scheme,u.netloc)!=(base.scheme,base.netloc):
+        raise HTTPException(422,"Home URL must belong to the model website")
+    if config.fresh_each_request and config.strategy=="current":raise HTTPException(422,"Choose a fresh-chat strategy before enabling fresh requests")
+    return config.model_dump()
+
 class ImportInput(ModelInput):
     elements: dict[str,Locator]
     version: int = Field(default=1,ge=1)
     workflows: dict[str,list[RecordedStep]] = Field(default_factory=dict,max_length=50)
+    session: SessionConfig | None = None
 
 class WorkflowInput(BaseModel):
     action: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$",max_length=60)
@@ -82,6 +102,7 @@ class ReassignInput(BaseModel):
 
 class ChatOptions(BaseModel):
     new_chat: bool = False
+    private_chat: bool = False
     history_mode: str = Field(default="transcript",pattern=r"^(transcript|append)$")
     actions: dict[str,str] = Field(default_factory=dict,max_length=20)
 
@@ -161,6 +182,16 @@ class Bridge:
         elif msg.get("type") == "rpc_error":
             job[2].put_nowait(("error",str(msg.get("error","Browser command failed"))[:500]))
 
+    async def start_session(self,model,private=False):
+        config=model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","strategy":"button" if "new_chat" in model["elements"] or "new_chat" in model.get("workflows",{}) else "current"}
+        strategy="private" if private else config["strategy"]
+        if strategy=="current":raise HTTPException(422,"Configure a fresh-chat strategy in Studio first")
+        if strategy=="private" and not ("private_chat" in model["elements"] or "private_chat" in model.get("workflows",{})):
+            raise HTTPException(422,"Configure a private-chat control or workflow first; normal chat will not be used")
+        if strategy=="button" and not ("new_chat" in model["elements"] or "new_chat" in model.get("workflows",{})):
+            raise HTTPException(422,"Capture a new-chat button or choose Home URL")
+        return await self.rpc(model,"start_session",{"strategy":strategy,"home_url":config["home_url"],"elements":model["elements"],"workflows":model.get("workflows",{})},timeout=35)
+
     async def rpc(self, model, command, args=None, on_delta=None, timeout=100):
         client_id = model["client_id"]
         connection = self.registry.items.get(client_id)
@@ -172,7 +203,7 @@ class Bridge:
         self.pending[rid]=(client_id,connection,queue)
         await self.event(command+".start",model["name"],rid)
         try:
-            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":args or {}})
+            await connection.socket.send_json({"type":"rpc","id":rid,"command":command,"profile":model["profile"],"url":model["url"],"args":{"elements":model.get("elements",{}),**(args or {}),"session":model.get("session") or {"home_url":urlsplit(model["url"]).scheme+"://"+urlsplit(model["url"]).netloc+"/","quiet_seconds":6}}})
             async with asyncio.timeout(timeout):
                 while True:
                     if self.registry.items.get(client_id) is not connection:
@@ -275,11 +306,11 @@ class Bridge:
         @app.get("/api/models/{name}/export",dependencies=auth)
         async def export(name:str):
             m=await self.get(name)
-            return {**{k:m[k] for k in ("name","url","elements","version")},"workflows":m.get("workflows",{})}
+            return {**{k:m[k] for k in ("name","url","elements","version")},"workflows":m.get("workflows",{}), "session":m.get("session")}
 
         @app.post("/api/models/import",dependencies=auth,status_code=201)
         async def import_model(data:ImportInput):
-            allowed={"input","send","response","stop","new_chat","completion"}
+            allowed={"input","send","response","stop","new_chat","completion","private_chat","private_indicator"}
             if not set(data.elements)<=allowed or any(len(selector)>1000 for loc in data.elements.values() for selector in loc.selectors):
                 raise HTTPException(422,"Unsupported or oversized locator")
             workflows={}
@@ -293,7 +324,7 @@ class Bridge:
             async with self.locks[data.name]:
                 if any(m["name"]==data.name for m in await self.models()):raise HTTPException(409,"Model name already exists")
                 if data.client_id not in self.registry.items:raise HTTPException(503,"Connect the target client first")
-                m={"name":data.name,"client_id":data.client_id,"url":data.url,"profile":str(uuid4()),"elements":{k:v.model_dump() for k,v in data.elements.items()},"version":data.version,"status":"draft","validation":[],"workflows":workflows}
+                m={"name":data.name,"client_id":data.client_id,"url":data.url,"profile":str(uuid4()),"elements":{k:v.model_dump() for k,v in data.elements.items()},"version":data.version,"status":"draft","validation":[],"workflows":workflows,"session":check_session(data.session,data.url) if data.session else None}
                 opened=await self.rpc(m,"open",timeout=30)
                 m["tab_id"]=opened.get("tab_id")
                 await self.save(m)
@@ -446,7 +477,9 @@ class Bridge:
                     if latest["status"]!="ready": raise HTTPException(409,"Model configuration changed")
                     workflows=latest.get("workflows",{})
                     requested=dict(payload.webbridge.actions)
-                    if payload.webbridge.new_chat:requested={"new_chat":"",**requested}
+                    config=latest.get("session") or {}
+                    if payload.webbridge.private_chat or payload.webbridge.new_chat or config.get("fresh_each_request"):
+                        await self.start_session(latest,private=payload.webbridge.private_chat)
                     prepared=[]
                     for action,value in requested.items():
                         steps=workflows.get(action)

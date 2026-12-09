@@ -5,9 +5,9 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from .automation import Locator, RecordedStep, now
+from .automation import Locator, RecordedStep, SessionConfig, check_session, now
 
-ROLES={"input","send","response","stop","new_chat","completion"}
+ROLES={"input","send","response","stop","new_chat","completion","private_chat","private_indicator"}
 
 class Create(BaseModel):
     name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$")
@@ -29,6 +29,7 @@ class Studio:
     def __init__(self, bridge):
         self.bridge=bridge
         self.tasks=set()
+        self.validations={}
 
     def schedule(self, client_id, connection, raw):
         if len(self.tasks)>=100:
@@ -78,10 +79,14 @@ class Studio:
                 raise HTTPException(422,"Invalid workflow")
             async with b.locks[d.name]:
                 if any(m["name"]==d.name for m in await b.models()):raise HTTPException(409,"Model ID already exists")
-                m={"name":d.name,"url":d.url,"client_id":client_id,"profile":str(uuid4()),"tab_id":int(data["tab_id"]),"elements":{k:v.model_dump() for k,v in d.elements.items()},"workflows":{k:[s.clean() for s in v] for k,v in d.workflows.items()},"status":"draft","version":1,"validation":[]}
+                m={"name":d.name,"url":d.url,"client_id":client_id,"profile":str(uuid4()),"tab_id":int(data["tab_id"]),"elements":{k:v.model_dump() for k,v in d.elements.items()},"workflows":{k:[s.clean() for s in v] for k,v in d.workflows.items()},"session":check_session(d.session,d.url) if d.session else None,"status":"draft","version":1,"validation":[]}
                 await b.save(m);return m
         name=data.get("name")
         if not isinstance(name,str) or len(name)>80:raise HTTPException(422,"Invalid model")
+        if op=="cancel_validation":
+            task=self.validations.get((client_id,name))
+            if task and not task.cancelling():task.cancel()
+            return {"cancelled":bool(task)}
         async with b.locks[name]:
             m=await b.get(name)
             if m["client_id"]!=client_id:raise HTTPException(403,"Model belongs to another browser")
@@ -90,10 +95,16 @@ class Studio:
                 m["tab_id"]=int(data["tab_id"]);m["status"]="draft";m["validation"]=[];m["version"]+=1
                 await b.save(m);return m
             if data.get("version")!=m["version"]:raise HTTPException(409,"Model changed. Reload the studio.")
+            if op=="session":
+                m["session"]=check_session(SessionConfig.model_validate(data["session"]),m["url"])
+                m["version"]+=1;m["status"]="draft";m["validation"]=[]
+                await b.save(m);return m
             if op=="element":
                 d=Edit.model_validate(data)
                 if d.role not in ROLES:raise HTTPException(422,"Invalid element role")
-                if d.locator:m["elements"][d.role]=d.locator.model_dump()
+                if d.locator:
+                    if d.locator.role!=d.role:raise HTTPException(422,"Locator role mismatch")
+                    m["elements"][d.role]=d.locator.model_dump()
                 else:m["elements"].pop(d.role,None)
                 m["version"]+=1;m["status"]="draft";m["validation"]=[]
                 await b.save(m);await b.event("studio.element",name,detail=d.role);return m
@@ -107,11 +118,16 @@ class Studio:
                 await b.save(m);return m
             if op=="validate":
                 if not {"input","send","response"}<=m["elements"].keys():raise HTTPException(422,"Capture all required elements")
-                # Execute validation via the existing server RPC, not a client assertion.
-                m["status"]="draft";m["validation"]=[];await b.save(m)
-                for expected in ("PING-731","PONG-842"):
-                    start=now()
-                    try:
+                key=(client_id,name)
+                self.validations[key]=asyncio.current_task()
+                m["status"]="validating";m["validation"]=[];m["validation_stage"]="Preparing"
+                try:
+                    await b.save(m)
+                    config=m.get("session") or {}
+                    if config.get("strategy","current")!="current":
+                        await b.start_session(m)
+                    for expected in ("PING-731","PONG-842"):
+                        start=now();m["validation_stage"]="Waiting for "+expected;await b.save(m)
                         count=0
                         async def observe(s):
                             nonlocal count
@@ -119,9 +135,14 @@ class Studio:
                         result=await b.rpc(m,"chat",{"elements":m["elements"],"prompt":"Reply with exactly: "+expected},on_delta=observe)
                         passed=isinstance(result,str) and result.strip()==expected and count>0
                         m["validation"].append({"expected":expected,"actual":str(result)[:200],"started":start,"ended":now(),"stream_events":count,"passed":passed})
+                        await b.save(m)
                         if not passed:break
-                    except HTTPException as e:
-                        m["validation"].append({"expected":expected,"error":str(e.detail),"passed":False,"started":start,"ended":now()});break
-                m["status"]="ready" if len(m["validation"])==2 and all(r["passed"] for r in m["validation"]) else "error"
-                await b.save(m);return m
+                    m["status"]="ready" if len(m["validation"])==2 and all(r["passed"] for r in m["validation"]) else "error"
+                except asyncio.CancelledError:
+                    m["status"]="draft";m["validation"].append({"expected":"Cancelled","passed":False,"error":"Validation cancelled. Website generation may continue."})
+                except Exception as e:
+                    m["status"]="error";m["validation"].append({"expected":m["validation_stage"],"passed":False,"error":str(e.detail) if isinstance(e,HTTPException) else str(e)[:350]})
+                finally:
+                    self.validations.pop(key,None);m.pop("validation_stage",None);await b.save(m)
+                return m
             raise HTTPException(422,"Unknown studio operation")
