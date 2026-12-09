@@ -659,7 +659,20 @@ globalThis.WB_I18N=(()=> {
   "retrying": "تلاش مجدد",
   "done": "انجام شد",
   "failed": "ناموفق",
-  "Menu reports open but its recorded control is unavailable": "منو باز است اما کنترل ثبت‌شده در دسترس نیست"
+  "Menu reports open but its recorded control is unavailable": "منو باز است اما کنترل ثبت‌شده در دسترس نیست",
+  "Capture custom control": "ثبت کنترل سفارشی",
+  "Detection sensitivity": "حساسیت تشخیص",
+  "Strict": "دقیق",
+  "Adaptive": "تطبیقی",
+  "High sensitivity": "حساسیت بالا",
+  "Adaptive match": "تطابق تطبیقی",
+  "Match score": "امتیاز تطابق",
+  "Matched stable attribute after element type changed": "تطابق ویژگی پایدار با وجود تغییر نوع المان",
+  "Uses saved control identity and surrounding structure. Ambiguous matches are rejected.": "شناسه کنترل و ساختار اطراف بررسی می‌شوند؛ تطابق مبهم پذیرفته نمی‌شود.",
+  "Recapture once to save an adaptive signature. Stable attributes can already match across tag changes.": "برای ذخیره اثر انگشت تطبیقی یک بار المان را دوباره ثبت کنید. ویژگی‌های پایدار از همین حالا با تغییر نوع المان هم قابل تشخیص هستند.",
+  "Adaptive detection ambiguous; add a more specific hint": "تشخیص تطبیقی مبهم است؛ یک نشانگر دقیق‌تر اضافه کنید",
+  "Select a small safe control · ↑ parent / ↓ child": "کنترل کوچک و امن انتخاب کنید · بالا: والد / پایین: فرزند",
+  "Select a clickable control · ↑ parent / ↓ child": "کنترل کلیک‌پذیر را انتخاب کنید · بالا: والد / پایین: فرزند"
 };
  let lang="en";
  const translate=(value,locale)=>locale==="fa"?(dictionary[value]??value):value;

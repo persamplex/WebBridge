@@ -15,3 +15,5 @@ Run recovery_smoke.py against an isolated test environment. Test-only extension 
 Run rules_smoke.py only in two isolated Chromium profiles with CDP endpoints, same local fixture origin, and test-only pregranted browsingData permission. It covers conflicting reasoning locators, marker deletion, rule editor, AND/NOT groups, permission in Studio, account clone and real six-second recovery with storage isolation. Set WEBBRIDGE_TEST_CDP_SECOND to the second endpoint.
 
 Run workflow_v60_smoke.py in an isolated Chromium and test database to exercise open-menu detection, idempotent slider retry, workflow-failure fallback before prompt submission, detailed events and the Playground execution trace.
+
+Run adaptive_v61_smoke.py in an isolated browser to verify custom control capture, high-sensitivity matching after DOM replacement, rejection of duplicate candidates, validation and API submission.

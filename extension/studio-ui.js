@@ -11,7 +11,7 @@
  };
  const tools={
    busy:()=>false,
-   capture:role=>frameSend("local_capture",{role,captureScope:capturePhase,session:config(),elements:model?.elements||{}}),
+   capture:(role,manual=false)=>frameSend("local_capture",{role,manual,captureScope:capturePhase,session:config(),elements:model?.elements||{}}),
    testLocator:(loc,index=null,highlight=true)=>frameSend("local_test",{locator:loc,index,highlight,phase:currentPhase(),session:config(),elements:model?.elements||{}}),
    record:(preset=false)=>frameSend("local_record",{preset,captureScope:capturePhase,session:config(),elements:model?.elements||{}}),
    workflow:args=>frameSend("local_workflow",{...args,session:config(),elements:model?.elements||{}})
@@ -29,6 +29,7 @@
  .preset-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:9px 0}.preset-card{padding:9px;border:1px solid #344d60;background:#142337;border-radius:9px;display:flex;flex-direction:column;gap:5px}.preset-card strong{font-size:12px}.preset-card .btn{width:100%}.preset-code{display:block;direction:ltr;text-align:left;background:#0d1928;border:1px solid #344d60;border-radius:7px;padding:8px;margin:5px 0 15px;font-size:11px;overflow-wrap:anywhere}
  .studio-menu{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:12px 0}.studio-menu .btn{white-space:normal;min-height:36px;font-size:10px}.studio-menu .active{border-color:#65e4c6;background:#21443f;color:#95f2d9}.rule-panel{padding:12px;border:1px solid #30445a;border-radius:11px;background:#142236;margin:9px 0}.rule-panel h3{margin-bottom:6px}.rule-panel input:not([type=checkbox]),.rule-panel select{width:100%;margin:5px 0}.rule-heading{display:flex;align-items:center;gap:6px;min-width:0}.rule-heading>input,.rule-heading>select,.rule-heading>b,.rule-heading>span:not(.rule-number){flex:1;min-width:0}.rule-number{display:grid;place-items:center;flex-shrink:0;width:24px;height:24px;background:#213a49;border-radius:6px;color:#8ee4d0}.rule-group{border:1px solid #426075;border-radius:9px;padding:8px;margin:9px 0}.rule-condition{border-inline-start:2px solid #597d90;border-radius:5px;background:#0f1b2b;padding:7px;margin:7px 0}.rule-toggle{display:flex!important;align-items:center;gap:7px;margin:7px 0;font-size:11px}.rule-toggle input{width:15px;height:15px;accent-color:#65e4c6;flex-shrink:0}.danger-link{color:#f8a6ad;border-color:#704852}.mapping-delete{display:flex;justify-content:flex-end;margin-top:8px}.rule-order{font-size:11px;color:#a9c2d4;margin:8px 0}.permission-state{margin:10px 0;color:#83dfc8}.rule-panel .row{flex-wrap:wrap}
  .studio-menu{grid-template-columns:repeat(2,minmax(0,1fr));position:sticky;top:0;z-index:2;background:#111e2e;padding:5px 0}.account-card{border:1px solid #344d60;padding:11px;margin:8px 0;border-radius:10px;background:#0f1b2b}.account-card.current{border-color:#65e4c6}.account-heading{display:flex;align-items:center;gap:10px}.account-avatar{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:#20443e;color:#92ead5;font-weight:700;flex-shrink:0}.account-name{min-width:0;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}.account-name small{font-size:10px;color:#a6b9ca}.account-buttons{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.account-new{padding-top:10px;margin-top:12px;border-top:1px solid #344d60}.rule-card .rule-heading>b{overflow-wrap:anywhere}.rule-state{font-size:10px;color:#9eb8ca;flex:0!important;white-space:nowrap}.rule-summary{background:#0d1928;border-radius:8px;padding:8px;margin-top:8px}.summary-line{display:flex;gap:8px;align-items:flex-start;font-size:11px;margin:4px 0}.summary-label{font-size:10px;color:#88daca;font-weight:700;min-width:32px;direction:ltr}.summary-text{min-width:0;overflow-wrap:anywhere;line-height:1.6}.rule-edit{border-top:1px solid #344d60;margin-top:12px;padding-top:8px}.rule-section-title{display:block;color:#a7e4d7;font-weight:650;margin-top:14px}.rule-panel .rule-heading input{margin:0}.rule-panel .rule-group{background:#102031}.rule-panel .rule-condition{background:#0d1928}
+ .detection-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0}.detection-row select{flex:1;min-width:100px;height:29px;font-size:11px}.detection-row .btn{font-size:10px}
  @keyframes appear{from{opacity:0;transform:translateY(7px) scale(.99)}to{opacity:1;transform:translateY(0) scale(1)}}@keyframes pulse{50%{opacity:.5}}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
  `;
  root.append(style);
@@ -84,20 +85,20 @@
  async function refresh(){models=await send("list");if(model){model=models.find(x=>x.name===model.name)||null}else{model=models.find(x=>x.attached)||null}if(model){try{livePhase=await send("local_phase",{session:config(),elements:model.elements})}catch{}}if(model?.status==="validating"){busy=true;$("busy").hidden=false;$("busyText").textContent=stageText(model.validation_stage||"Validating…");$("cancelValidation").hidden=false}render()}
  async function setModel(m){model=m;ruleDraft=null;activeMenu="mapping";results={};sessionDraft=null;openGroups.clear();await refresh()}
  async function saveElement(role,loc){model=await send("element",{name:model.name,version:model.version,role,locator:loc});results={...results,[role]:null};note(t("Saved to server"))}
- async function pick(role,hint=false){
+ async function pick(role,hint=false,manual=false){
    await run(hint?"Capture alternative element…":"Capture "+role+"…",async()=>{
     if(tools.busy())throw Error(t("Browser operation in progress"));
     host.style.display="none";let selected;
-    try{selected=await tools.capture(role)}finally{host.style.display="block"}
-    const loc=hint?structuredClone(model.elements[role]):{...selected,hints:[]};
-    if(hint){loc.hints=loc.hints||[];if(loc.hints.length>=8)throw Error(t("Maximum eight hints per element"));if(loc.hints.some(h=>JSON.stringify(h.selectors)===JSON.stringify(selected.selectors)&&((h.phase||"any")===selected.phase))||(JSON.stringify(loc.selectors)===JSON.stringify(selected.selectors)&&(loc.phase||"any")===selected.phase))throw Error(t("This element is already captured"));loc.hints.push({selectors:selected.selectors,tag:selected.tag,phase:selected.phase,expected_text:selected.expected_text||null})}
+    try{selected=await tools.capture(role,manual)}finally{host.style.display="block"}
+    const loc=hint?structuredClone(model.elements[role]):{...selected,detection:model.elements[role]?.detection||"strict",hints:[]};
+    if(hint){loc.hints=loc.hints||[];if(loc.hints.length>=8)throw Error(t("Maximum eight hints per element"));if(loc.hints.some(h=>JSON.stringify(h.selectors)===JSON.stringify(selected.selectors)&&((h.phase||"any")===selected.phase))||(JSON.stringify(loc.selectors)===JSON.stringify(selected.selectors)&&(loc.phase||"any")===selected.phase))throw Error(t("This element is already captured"));loc.hints.push({selectors:selected.selectors,tag:selected.tag,phase:selected.phase,expected_text:selected.expected_text||null,signature:selected.signature||null,custom_control:!!selected.custom_control})}
     else if(model.elements[role]?.hints)loc.hints=model.elements[role].hints;
     await saveElement(role,loc);openGroups.add(role);
     try{results[role]={...await tools.testLocator(loc,hint?loc.hints.length:null),ok:true}}catch(e){results[role]={ok:false,error:e.message}}
    })
  }
  async function test(role,index=null){if(busy)return;try{const r=await tools.testLocator(model.elements[role],index);results[role]={...r,ok:true};note(statusText({...r,ok:true}),false)}catch(e){results[role]={ok:false,error:e.message};note(e.message,true)}render()}
- async function changeHint(role,index,operation){await run(t("Saving hints…"),async()=>{const loc=structuredClone(model.elements[role]);if(operation==="remove")loc.hints.splice(index-1,1);else if(operation==="up"&&index>1)[loc.hints[index-2],loc.hints[index-1]]=[loc.hints[index-1],loc.hints[index-2]];else if(operation==="primary"){const h=loc.hints[index-1];loc.hints[index-1]={selectors:loc.selectors,tag:loc.tag,phase:loc.phase||"any",expected_text:loc.expected_text||null};loc.selectors=h.selectors;loc.tag=h.tag;loc.phase=h.phase||"any";loc.expected_text=h.expected_text||null}await saveElement(role,loc)})}
+ async function changeHint(role,index,operation){await run(t("Saving hints…"),async()=>{const loc=structuredClone(model.elements[role]);if(operation==="remove")loc.hints.splice(index-1,1);else if(operation==="up"&&index>1)[loc.hints[index-2],loc.hints[index-1]]=[loc.hints[index-1],loc.hints[index-2]];else if(operation==="primary"){const h=loc.hints[index-1];loc.hints[index-1]={selectors:loc.selectors,tag:loc.tag,phase:loc.phase||"any",expected_text:loc.expected_text||null,signature:loc.signature||null,custom_control:!!loc.custom_control};loc.selectors=h.selectors;loc.tag=h.tag;loc.phase=h.phase||"any";loc.expected_text=h.expected_text||null;loc.signature=h.signature||null;loc.custom_control=!!h.custom_control}await saveElement(role,loc)})}
  async function setScope(role,index,phase){
    await run(t("Saving settings…"),async()=>{
      const loc=structuredClone(model.elements[role]),group=index?loc.hints[index-1]:loc;
@@ -117,7 +118,8 @@
    if(res.ok){
      box.append(el("p","",t("Current page")+": "+phaseText(res.currentPhase||"any")+" · "+t("Saved scope")+": "+phaseText(res.phase||"any")));
      if(res.scopeMismatch){box.append(el("p","",t("This element exists here, but the saved scope excludes this page. Enable it on both pages if it is the same control.")),btn(t("Use on all pages"),()=>setScope(role,res.index,"any"),"btn scope-button"))}
-     if(res.relaxed)box.append(el("p","",t("Matched stable attribute after editor type changed")));
+     if(res.adaptive)box.append(el("p","",t("Adaptive match")+" · "+t("Match score")+": "+res.confidence+"/100"));
+     else if(res.relaxed)box.append(el("p","",t("Matched stable attribute after element type changed")));
      if(res.preview)box.append(el("div","preview",res.preview));
    }
    card.append(box);
@@ -247,6 +249,22 @@
   for(const [role,label,required] of roles){
     const loc=model.elements[role],res=results[role];const card=el("div","element"+(res?.ok===false?" fail":res?.scopeMismatch?" scope-warning":res?.ok?" good":loc?" mapped":""));
     const row=el("div","element-head"),title=el("div");const titleText=el("div","element-title");titleText.append(el("span","dot"),document.createTextNode(label));title.append(titleText,el("div","sub",loc?formatNum(1+(loc.hints?.length||0))+t(" saved locators · ")+[...new Set([loc,...(loc.hints||[])].map(g=>t(g.phase||"any")))].join(" / ")+(res?.scopeMismatch?t(" · Scope mismatch"):res?.ok?t(" · Tested"):res?.ok===false?t(" · Failed"):t(" · Saved")):required?t("Required"):t("Optional")));row.append(title,btn(loc?t("Recapture"):t("Capture"),()=>pick(role),loc?"btn":"btn primary"));card.append(row);
+    const actionRole=["send","stop","new_chat","private_chat"].includes(role);
+    if(actionRole){
+      const options=el("div","detection-row");
+      options.append(btn(t("Capture custom control"),()=>pick(role,false,true),"btn"));
+      if(loc){
+        const mode=ruleSelect([["strict","Strict"],["adaptive","Adaptive"],["high","High sensitivity"]],loc.detection||"strict",value=>run(t("Saving settings…"),async()=>{
+          const copy=structuredClone(model.elements[role]);copy.detection=value;await saveElement(role,copy);
+          try{results[role]={...await tools.testLocator(copy,null,false),ok:true}}catch(e){results[role]={ok:false,error:e.message}}
+        }));
+        mode.setAttribute("aria-label",t("Detection sensitivity"));options.append(mode);
+      }
+      card.append(options);
+      if(loc&&(loc.detection||"strict")!=="strict"){
+        card.append(el("p","sub",loc.signature?t("Uses saved control identity and surrounding structure. Ambiguous matches are rejected."):t("Recapture once to save an adaptive signature. Stable attributes can already match across tag changes.")));
+      }
+    }
     if(loc){
      const controls=el("div","row");controls.append(btn(t("Test"),()=>test(role)),btn(t("+ Hint"),()=>pick(role,true)),btn(openGroups.has(role)?t("Hide hints"):t("Hints"),()=>{openGroups.has(role)?openGroups.delete(role):openGroups.add(role);render()}));card.append(controls);
      if(res)showResult(role,res,card);
@@ -259,7 +277,7 @@
        const g=el("div","group"),top=el("div","group-top");top.append(el("span","",(i?t("Hint ")+i:t("Primary locator"))+" · "+t(group.phase||"any")),btn(t("Test"),()=>test(role,i)));g.append(top);
        const scopeRow=el("div","group-scope"),select=el("select");for(const value of ["any","home","chat"])select.append(new Option(t(value),value));select.value=group.phase||"any";select.disabled=busy;select.setAttribute("aria-label",t("Saved scope"));select.onchange=()=>setScope(role,i,select.value);scopeRow.append(el("span","",t("Saved scope")),select);g.append(scopeRow);
        const details=el("details","selector-details");details.append(el("summary","",t("Technical selectors")),el("code","",group.selectors.join("\n")));g.append(details);if(group.expected_text)g.append(el("p","sub",t("Expected text: ")+group.expected_text));
-       if(!i&&loc.hints?.length){g.append(btn(t("Remove primary"),()=>{if(!confirm(t("Remove primary and promote first alternative?")))return;void run(t("Saving hints…"),async()=>{const copy=structuredClone(model.elements[role]),h=copy.hints.shift();await saveElement(role,{...h,role,hints:copy.hints})})},"btn danger-link"))}
+       if(!i&&loc.hints?.length){g.append(btn(t("Remove primary"),()=>{if(!confirm(t("Remove primary and promote first alternative?")))return;void run(t("Saving hints…"),async()=>{const copy=structuredClone(model.elements[role]),h=copy.hints.shift();await saveElement(role,{...h,role,detection:copy.detection||"strict",hints:copy.hints})})},"btn danger-link"))}
        if(i){const r=el("div","row");r.append(btn(t("Promote"),()=>changeHint(role,i,"primary")),btn("↑",()=>changeHint(role,i,"up")),btn(t("Remove"),()=>changeHint(role,i,"remove")));g.append(r)}card.append(g)
       });
 

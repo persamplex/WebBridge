@@ -28,12 +28,26 @@ class ApiKeyInput(BaseModel):
     name: str = Field(min_length=1,max_length=120)
     models: list[str] = Field(default_factory=list,max_length=100)
 
+class ElementSignature(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    label: str = Field(default="",max_length=120)
+    icon: str = Field(default="",max_length=32)
+    anchors: list[str] = Field(default_factory=list,max_length=5)
+    classes: list[str] = Field(default_factory=list,max_length=6)
+    @field_validator("anchors","classes")
+    @classmethod
+    def bounded_signature(cls,v):
+        if any(len(x)>180 for x in v):raise ValueError("Invalid element signature")
+        return v
+
 class LocatorHint(BaseModel):
     model_config=ConfigDict(extra="forbid")
     selectors: list[str] = Field(min_length=1,max_length=12)
     tag: str = Field(max_length=60)
     phase: str = Field(default="any",pattern=r"^(any|home|chat)$")
     expected_text: str | None = Field(default=None,max_length=300)
+    signature: ElementSignature | None = None
+    custom_control: bool = False
     @field_validator("selectors")
     @classmethod
     def bounded(cls,v):
@@ -46,7 +60,10 @@ class Locator(BaseModel):
     tag: str = Field(max_length=60)
     phase: str = Field(default="any",pattern=r"^(any|home|chat)$")
     expected_text: str | None = Field(default=None,max_length=300)
+    signature: ElementSignature | None = None
+    custom_control: bool = False
     role: str = Field(max_length=60)
+    detection: str = Field(default="strict",pattern=r"^(strict|adaptive|high)$")
     hints: list[LocatorHint] = Field(default_factory=list,max_length=8)
     @field_validator("selectors")
     @classmethod
