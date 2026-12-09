@@ -671,7 +671,14 @@ const dictionary:Record<string,string>={
   "Recapture once to save an adaptive signature. Stable attributes can already match across tag changes.": "برای ذخیره اثر انگشت تطبیقی یک بار المان را دوباره ثبت کنید. ویژگی‌های پایدار از همین حالا با تغییر نوع المان هم قابل تشخیص هستند.",
   "Adaptive detection ambiguous; add a more specific hint": "تشخیص تطبیقی مبهم است؛ یک نشانگر دقیق‌تر اضافه کنید",
   "Select a small safe control · ↑ parent / ↓ child": "کنترل کوچک و امن انتخاب کنید · بالا: والد / پایین: فرزند",
-  "Select a clickable control · ↑ parent / ↓ child": "کنترل کلیک‌پذیر را انتخاب کنید · بالا: والد / پایین: فرزند"
+  "Select a clickable control · ↑ parent / ↓ child": "کنترل کلیک‌پذیر را انتخاب کنید · بالا: والد / پایین: فرزند",
+  "Idle tab TTL": "مهلت تب غیرفعال (TTL)",
+  "Device settings saved": "تنظیمات دستگاه ذخیره شد",
+  "TTL closes idle background conversation tabs only. Zero disables it.": "TTL فقط تب‌های گفتگوی غیرفعال در پس‌زمینه را می‌بندد. صفر یعنی غیرفعال.",
+  "Conversation tab expired. Start a new conversation or send complete history.": "مهلت تب گفتگو تمام شده است. گفتگوی جدید شروع کنید یا تاریخچه کامل را ارسال کنید.",
+  "Conversation tab is expiring; start a new conversation": "تب گفتگو در حال بسته شدن است؛ گفتگوی جدید شروع کنید.",
+  "Composer text changed before submission; message not sent": "متن کادر پیام پیش از ارسال تغییر کرد؛ پیام ارسال نشد",
+  "Website is still generating; message not sent": "سایت هنوز در حال تولید است؛ پیام ارسال نشد"
 };
 export const lang=localStorage.getItem("wb_language")==="fa"?"fa":"en";
 document.documentElement.lang=lang;

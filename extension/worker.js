@@ -1,6 +1,40 @@
 importScripts("accounts.js");
 let socket, timer, reconnectTimer, attempt = 0, generation = 0;
 const jobs = new Map();
+let ttlSeconds=0,ttlSweeping=false;
+const ttlClosing=new Set();
+const ttlKey=k=>"ttl_meta_"+k;
+const expiredKey=k=>"expired_"+k;
+function applyTTL(value){ttlSeconds=Number.isInteger(value)&&value>=0&&value<=86400?value:0}
+async function touchConversation(key,tab,origin,lease=0){
+ if(!key.startsWith("conversation_"))return;
+ await chrome.storage.session.set({[ttlKey(key)]:{tab,origin,clientId:state.clientId,last:Date.now(),lease:Date.now()+lease}});
+}
+async function expireConversations(){
+ if(ttlSweeping||!ttlSeconds||state.status!=="connected"||!state.clientId)return;
+ ttlSweeping=true;
+ try{
+   const all=await chrome.storage.session.get(null),now=Date.now();
+   const tombstones=Object.entries(all).filter(([k,v])=>k.startsWith("expired_conversation_")).sort((a,b)=>b[1]-a[1]);
+   const old=tombstones.filter((x,i)=>i>=500||now-x[1]>86400000).map(x=>x[0]);
+   if(old.length)await chrome.storage.session.remove(old);
+   for(const [metaKey,meta] of Object.entries(all)){
+     if(!metaKey.startsWith("ttl_meta_conversation_")||meta?.clientId!==state.clientId||now-meta.last<ttlSeconds*1000||now<meta.lease)continue;
+     const key=metaKey.slice("ttl_meta_".length),id=meta.tab;
+     if(all[key]!==id||studioTabs.has(id)||accountLocks.has(meta.origin)||[...jobs.values()].some(j=>j.tab===id))continue;
+     ttlClosing.add(id);
+     try{
+       const tab=await chrome.tabs.get(id),fresh=await chrome.storage.session.get([key,metaKey,"studio_"+id]);
+       if(tab.active||tab.audible||tab.status==="loading"||fresh["studio_"+id]||new URL(tab.url).origin!==meta.origin||fresh[key]!==id||Date.now()-fresh[metaKey]?.last<ttlSeconds*1000||Date.now()<fresh[metaKey]?.lease||[...jobs.values()].some(j=>j.tab===id)||!ttlSeconds)continue;
+       await chrome.storage.session.set({[expiredKey(key)]:Date.now()});
+       try{await chrome.tabs.remove(id)}catch(e){await chrome.storage.session.remove(expiredKey(key));throw e}
+       await chrome.storage.session.remove([key,metaKey]);
+       if(socket?.readyState===WebSocket.OPEN)socket.send(JSON.stringify({type:"tab_expired"}));
+     }catch{}finally{ttlClosing.delete(id)}
+   }
+ }finally{ttlSweeping=false}
+}
+setInterval(()=>void expireConversations().catch(()=>{}),1000);
 const studioPending=new Map();
 const studioTabs=new Set();
 const studioOrigins=new Map();
@@ -58,6 +92,7 @@ async function connect() {
     if(message.type==="studio_result"){
       const p=studioPending.get(message.id);if(p){studioPending.delete(message.id);clearTimeout(p.timer);message.error?p.reject(Error(message.error)):p.resolve(message.result)}return;
     }
+    if(message.type==="client_settings"||message.type==="heartbeat_ack"){applyTTL(message.tab_ttl_seconds);return;}
     if (message.type === "rpc") { void rpc(ws,message); return; }
     if (message.type === "rpc_cancel") { const job=jobs.get(message.id); if(job){
       job.cancelled=true;
@@ -67,6 +102,8 @@ async function connect() {
       })();
     } return; }
     if (message.type === "auth_ok") {
+      applyTTL(message.tab_ttl_seconds);
+      for(const tab of await chrome.tabs.query({active:true}))previouslyActive.set(tab.windowId,tab.id);
       attempt = 0;
       report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null});
       const ping=()=>{if(socket!==ws||ws.readyState!==WebSocket.OPEN)return;if(pingFlight&&performance.now()-pingFlight.start<10000)return;if(pingFlight)report(state.status,{pingMs:null});const nonce=crypto.randomUUID();pingFlight={nonce,start:performance.now()};ws.send(JSON.stringify({type:"ping",nonce}))};
@@ -155,13 +192,18 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   return true;
 });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === "reconnect"){if(!socket&&!reconnectTimer)connect();void drainLaunches()}
+  if (alarm.name === "reconnect"){void expireConversations().catch(()=>{});if(!socket&&!reconnectTimer)connect();void drainLaunches()}
 });
 chrome.alarms.create("reconnect", {periodInMinutes: 1});
 connect();
 
 async function rpc(ws,m){
- const reply=(type,data)=>{if(socket===ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type,id:m.id,...data}))};
+ let terminal=null;
+ const sendReply=(type,data)=>{if(socket===ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type,id:m.id,...data}))};
+ const reply=(type,data)=>{
+   if(type==="rpc_result"||type==="rpc_error")terminal={type,data};
+   else sendReply(type,data);
+ };
  try{
   if(!/^[a-f0-9-]{36}$/.test(m.profile))throw Error("Invalid profile");
   const url=new URL(m.url);
@@ -170,11 +212,16 @@ async function rpc(ws,m){
   const conversation=m.args?.conversation;
   if(conversation&&!/^[a-f0-9-]{36}$/.test(conversation))throw Error("Invalid conversation ID");
   const key=conversation?"conversation_"+m.profile+"_"+conversation:"profile_"+m.profile;
-  const prev=(await chrome.storage.session.get(key))[key];
+  const binding=await chrome.storage.session.get([key,expiredKey(key)]),prev=binding[key];
+  if(prev&&ttlClosing.has(prev))throw Error("Conversation tab is expiring; start a new conversation");
+  if(conversation&&binding[expiredKey(key)]&&!prev){
+    if(m.command!=="conversation_open"||!m.args.rebuild_expired)throw Error("Conversation tab expired. Start a new conversation or send complete history.");
+    await chrome.storage.session.remove(expiredKey(key));
+  }
   if(m.command==="conversation_open"){
     if(!conversation||!await chrome.permissions.contains({origins:[url.origin+"/*"]}))throw Error("Grant website permission first");
     if(prev){
-      try{const tab=await chrome.tabs.get(prev);if(new URL(tab.url).origin===url.origin){reply("rpc_result",{result:{created:false,tab_id:prev}});return}}catch{}
+      try{const tab=await chrome.tabs.get(prev);if(new URL(tab.url).origin===url.origin){await touchConversation(key,prev,url.origin,180000);reply("rpc_result",{result:{created:false,tab_id:prev}});return}}catch{}
       throw Error("Conversation tab is missing or changed; start a new conversation ID");
     }
     const home=new URL(m.args.home_url||url.origin+"/");
@@ -198,6 +245,7 @@ async function rpc(ws,m){
         if(!ready)throw Error("Could not verify an empty conversation on the Home URL");
       }
       await chrome.storage.session.set({[key]:tab.id});
+      await touchConversation(key,tab.id,url.origin,180000);
       reply("rpc_result",{result:{created:true,tab_id:tab.id}});
     }catch(e){await chrome.tabs.remove(tab.id).catch(()=>{});throw e}
     return;
@@ -218,7 +266,7 @@ async function rpc(ws,m){
   if(!await chrome.permissions.contains({origins:[url.origin+"/*"]}))throw Error("Open extension on website and click Allow this website");
   if([...jobs.values()].some(j=>j.tab===prev))throw Error("Profile tab is busy");
    if([...jobs.values()].some(j=>j.recovering&&j.origin===url.origin))throw Error("Website recovery is in progress");
-  const job={tab:prev,ws,cancelled:false,origin:url.origin};jobs.set(m.id,job);
+  const job={tab:prev,ws,cancelled:false,origin:url.origin,conversationKey:conversation?key:null};jobs.set(m.id,job);
   if(m.command==="chat"){
     job.chatArgs=m.args;
     try{const result=await runChat(job,m.args,reply);reply("rpc_result",{result});return}
@@ -266,7 +314,15 @@ async function rpc(ws,m){
   if(result?.error)throw Error(result.error);
   reply("rpc_result",{result:result.result});
  }catch(e){reply("rpc_error",{error:e.message||"Browser operation failed"})}
- finally{const job=jobs.get(m.id);if(job?.stopTask)await job.stopTask;jobs.delete(m.id)}
+ finally{const job=jobs.get(m.id);if(job?.stopTask)await job.stopTask;
+   if(job?.conversationKey){
+     const lease=m.command==="chat"&&job.submissionAttempted&&terminal?.type!=="rpc_result"?120000:m.command==="workflow"&&terminal?.type==="rpc_result"?15000:0;
+     await touchConversation(job.conversationKey,job.tab,job.origin,lease).catch(()=>{});
+   }
+   jobs.delete(m.id);
+   // A following command must never see the previous job as busy after its result.
+   if(terminal)sendReply(terminal.type,terminal.data);
+ }
 }
 
 function studioRequest(operation,data={}){
@@ -404,9 +460,17 @@ chrome.tabs.onRemoved.addListener(async id=>{
  studioTabs.delete(id);frameReady.delete(id);studioOrigins.delete(id);await chrome.storage.session.remove("studio_"+id);
  const bindings=await chrome.storage.session.get(null);
  const stale=Object.entries(bindings).filter(([k,v])=>(k.startsWith("profile_")||k.startsWith("conversation_"))&&v===id).map(([k])=>k);
- if(stale.length)await chrome.storage.session.remove(stale);
+ if(stale.length)await chrome.storage.session.remove([...stale,...stale.filter(k=>k.startsWith("conversation_")).map(ttlKey)]);
 });
 
+const previouslyActive=new Map();
+chrome.tabs.onActivated.addListener(async({tabId,windowId})=>{
+ const previous=previouslyActive.get(windowId);previouslyActive.set(windowId,tabId);
+ const all=await chrome.storage.session.get(null);
+ for(const [key,meta] of Object.entries(all))if(key.startsWith("ttl_meta_conversation_")&&(meta?.tab===tabId||meta?.tab===previous)){
+   await chrome.storage.session.set({[key]:{...meta,last:Date.now()}});
+ }
+});
 chrome.tabs.onUpdated.addListener((id,change)=>{
  if(change.url||change.status==="complete")void maintainStudio(id,change);
 });

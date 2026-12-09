@@ -19,6 +19,9 @@ log = logging.getLogger("webbridge")
 class ClientCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
+class ClientSettings(BaseModel):
+    tab_ttl_seconds: int = Field(default=0,ge=0,le=86400)
+
 def create_app(settings: Settings | None = None):
     settings = settings or Settings.from_env()
     if len(settings.admin_token) < 32:
@@ -57,6 +60,7 @@ def create_app(settings: Settings | None = None):
             "browser_version": live.browser_version if live else None,
             "extension_version": live.extension_version if live else None,
             "tab_count": live.tab_count if live else 0,
+            "tab_ttl_seconds":client.tab_ttl_seconds,
         }
 
     @app.get("/health")
@@ -83,6 +87,19 @@ def create_app(settings: Settings | None = None):
             db.add(client)
             await db.commit()
         return {**view(client), "key": key}
+
+    @app.put("/api/clients/{client_id}/settings", dependencies=[Depends(admin)])
+    async def client_settings(client_id:str,payload:ClientSettings):
+        async with auth_lock, sessions() as db:
+            client=await db.get(BrowserClient,client_id)
+            if not client:raise HTTPException(404,"Client not found")
+            client.tab_ttl_seconds=payload.tab_ttl_seconds
+            await db.commit()
+            live=registry.items.get(client_id)
+            if live:
+                try:await live.socket.send_json({"type":"client_settings","tab_ttl_seconds":client.tab_ttl_seconds})
+                except (RuntimeError,OSError):pass
+            return view(client)
 
     @app.post("/api/clients/{client_id}/rotate", dependencies=[Depends(admin)])
     async def rotate(client_id: str):
@@ -158,7 +175,7 @@ def create_app(settings: Settings | None = None):
                 await db.commit()
                 connection = Connection(ws, auth.browser_version, auth.extension_version)
                 registry.items[client_id] = connection
-                await ws.send_json({"type": "auth_ok", "client_id": client_id, "client_name": client.name, "heartbeat_interval": 15})
+                await ws.send_json({"type": "auth_ok", "client_id": client_id, "client_name": client.name, "heartbeat_interval": 15,"tab_ttl_seconds":client.tab_ttl_seconds})
             log.info("browser_connected client_id=%s", client_id)
             while True:
                 raw = await asyncio.wait_for(ws.receive_json(), 45)
@@ -173,10 +190,16 @@ def create_app(settings: Settings | None = None):
                     if isinstance(nonce,str) and len(nonce)<=80:
                         await ws.send_json({"type":"pong","nonce":nonce})
                     continue
+                if isinstance(raw,dict) and raw.get("type")=="tab_expired":
+                    await bridge.event("conversation.expired",detail="Idle managed tab closed by browser "+client_id[:8])
+                    continue
                 msg = Heartbeat.model_validate(raw)
                 connection.last_heartbeat = utcnow()
                 connection.tab_count = msg.tab_count
-                await ws.send_json({"type": "heartbeat_ack"})
+                async with sessions() as db:
+                    current=await db.get(BrowserClient,client_id)
+                    ttl=current.tab_ttl_seconds if current else 0
+                await ws.send_json({"type": "heartbeat_ack","tab_ttl_seconds":ttl})
         except WebSocketDisconnect:
             pass
         except (ValidationError, ValueError, asyncio.TimeoutError):

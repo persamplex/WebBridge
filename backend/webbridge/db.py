@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, DateTime, Boolean
+from sqlalchemy import String, DateTime, Boolean, Integer
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 def utcnow():
@@ -14,6 +14,7 @@ class BrowserClient(Base):
     name: Mapped[str] = mapped_column(String(120))
     key_digest: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    tab_ttl_seconds: Mapped[int] = mapped_column(Integer, default=0, server_default="0",nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

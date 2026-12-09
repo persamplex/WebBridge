@@ -1,3 +1,4 @@
+from .streaming import AppendOnly
 """Constrained browser RPC, persistent web models, validation and chat API."""
 import asyncio
 import hashlib
@@ -755,7 +756,7 @@ class Bridge:
                         prepared.append((steps,value,action))
                     # A new conversation owns a separate browser tab. Initialize only once.
                     if on_progress:await on_progress({"phase":"preparing","reasoning":"","stop":False})
-                    opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=55)
+                    opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"rebuild_expired":len(payload.messages)>1 and payload.webbridge.history_mode!="append","home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=55)
                     if not opened or not isinstance(opened.get("created"),bool):raise HTTPException(502,"Browser extension must be updated for conversation tabs")
                     message=prompt
                     if opened["created"] and len(payload.messages)>1 and payload.webbridge.history_mode!="append":
@@ -777,11 +778,9 @@ class Bridge:
                     reasoning=progress["reasoning"]
                 answer=await execute(on_progress=observe)
                 return {"id":rid,"object":"chat.completion","created":created,"model":m["name"],"choices":[{"index":0,"message":{"role":"assistant","content":answer,**({"reasoning_content":reasoning} if include_reasoning and reasoning else {})},"finish_reason":"stop"}]}
-            # OpenAI-style SSE is append-only. A reasoning preset may revise earlier
-            # text, so auto mode buffers the public API until the final answer.
-            # The private dashboard protocol can carry corrective snapshots.
-            buffered=not playground and (payload.webbridge.stream_mode=="buffered" or
-                (payload.webbridge.stream_mode=="auto" and (include_reasoning or payload.reasoning_effort is not None or any(n.startswith("reasoning_") for n in payload.webbridge.actions))))
+            # Live append-only deltas are the default, including reasoning presets.
+            # Explicit buffered mode remains available for clients that request it.
+            buffered=not playground and payload.webbridge.stream_mode=="buffered"
             async def stream():
                 q=asyncio.Queue()
                 async def delta(s): await q.put(("delta",s))
@@ -790,7 +789,7 @@ class Bridge:
                     try: await q.put(("done",await execute(delta,progress)))
                     except Exception as e: await q.put(("error",str(e.detail) if isinstance(e,HTTPException) else "Execution failed"))
                 task=asyncio.create_task(work())
-                sent="";reasoning=""
+                sent="";reasoning="";content_stream=AppendOnly();reason_stream=AppendOnly()
                 def chunk(content=None,finish=None,reason=None):
                     d={"reasoning_content":reason} if reason is not None else {"content":content} if content is not None else ({} if finish else {"role":"assistant"})
                     return "data: "+json.dumps({"id":rid,"object":"chat.completion.chunk","created":created,"model":m["name"],"choices":[{"index":0,"delta":d,"finish_reason":finish}]})+"\n\n"
@@ -806,17 +805,27 @@ class Bridge:
                             reasoning=value["reasoning"]
                             if playground:
                                 yield "data: "+json.dumps({"webbridge_progress":value})+"\n\n"
+                            elif include_reasoning and not buffered and reasoning:
+                                part=reason_stream.update(reasoning)
+                                if part:yield chunk(reason=part)
                             continue
                         if buffered and kind=="delta":continue
-                        if kind=="done" and include_reasoning and reasoning and not playground:
-                            yield chunk(reason=reasoning)
-                        if playground and not value.startswith(sent):
-                            yield "data: "+json.dumps({"webbridge_snapshot":value})+"\n\n"
-                            sent=value
-                        if not value.startswith(sent):
-                            yield "data: "+json.dumps({"error":{"message":"Website revised already-streamed text","type":"stream_correction"}})+"\n\n"; break
-                        if len(value)>len(sent):
-                            yield chunk(value[len(sent):]); sent=value
+                        if playground:
+                            if not value.startswith(sent):
+                                yield "data: "+json.dumps({"webbridge_snapshot":value})+"\n\n"
+                                sent=value
+                            if len(value)>len(sent):
+                                yield chunk(value[len(sent):]);sent=value
+                        else:
+                            try:
+                                if kind=="done" and include_reasoning:
+                                    part=reason_stream.update(reasoning,final=True)
+                                    if part:yield chunk(reason=part)
+                                part=content_stream.update(value,final=kind=="done")
+                                if part:yield chunk(part)
+                            except ValueError as e:
+                                await self.event("stream.correction",m["name"],detail=str(e))
+                                yield "data: "+json.dumps({"error":{"message":str(e),"type":"stream_correction"}})+"\n\n";break
                         if kind=="done":
                             yield chunk(finish="stop");break
                     yield "data: [DONE]\n\n"

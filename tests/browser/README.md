@@ -17,3 +17,5 @@ Run rules_smoke.py only in two isolated Chromium profiles with CDP endpoints, sa
 Run workflow_v60_smoke.py in an isolated Chromium and test database to exercise open-menu detection, idempotent slider retry, workflow-failure fallback before prompt submission, detailed events and the Playground execution trace.
 
 Run adaptive_v61_smoke.py in an isolated browser to verify custom control capture, high-sensitivity matching after DOM replacement, rejection of duplicate candidates, validation and API submission.
+
+Run ttl_v62_smoke.py with an isolated browser and database. It covers Persian HTML-to-Markdown conversion, multiple live SSE content deltas before completion, TTL protection during generation, managed-tab expiry, history reconstruction, and disabled TTL.

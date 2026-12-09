@@ -213,16 +213,87 @@
  // Exclude explicitly marked reasoning/status UI, not arbitrary prose containing the word "thinking".
  const reasoningUI='[data-role="reasoning"],[data-role="thinking"],[data-message-author-role="reasoning"],[data-testid="thinking-indicator"],[data-testid="reasoning-indicator"],[data-testid="thinking-status"],[data-testid="reasoning-status"],[data-testid="thinking-content"],[data-testid="reasoning-content"],[data-testid="reasoning-panel"],[role="status"],[role="progressbar"]';
  const transientText=text=>/^(?:thinking|reasoning|processing|generating(?: response)?|working(?: on it)?|در حال (?:تفکر|فکر کردن|پردازش|تولید پاسخ)|درحال (?:تفکر|فکر کردن|پردازش|تولید پاسخ))(?:\s*[.…]+)?$/iu.test(text.trim());
+ // Remove only citation UI that has an explicit structural identity. Ordinary
+ // numbers, numbered lists, footnotes in prose, and user-authored links are retained.
+ const citationUI='[data-citation],[data-citation-index],[data-citation-id],[data-testid*="citation" i],[data-testid*="reference-marker" i],.citation,.citation-marker,.citation-link,.citation-badge,.inline-citation,.reference-marker,.reference-badge,.ds-citation,.ds-citation-marker';
+ function isCitation(e){
+   if(e.matches(citationUI))return true;
+   const label=[e.getAttribute("aria-label"),e.getAttribute("title")].filter(Boolean).join(" ");
+   return e.matches('sup,a,span')&&/^\s*\[?\d+\]?\s*$/.test(e.textContent||"")&&(/citation|reference|source|ارجاع|منبع/i.test(label)||e.matches('a[href^="#cite"],a[href^="#ref"],a[href^="#source"]'));
+ }
+ function toMarkdown(root){
+   const raw=n=>n.textContent||"";
+   const safeURL=h=>{if(!h)return "";try{const u=new URL(h,location.href);return ["https:","http:"].includes(u.protocol)&&!u.username&&!u.password?u.href.replace(/\(/g,"%28").replace(/\)/g,"%29"):""}catch{return ""}};
+   const wrap=(t,marker)=>{const lead=t.match(/^\s*/)[0],tail=t.match(/\s*$/)[0],body=t.trim();return body?lead+marker+body+marker+tail:t};
+   const fence=t=>{const runs=t.match(/`+/g)||[];return "`".repeat(Math.max(3,1+Math.max(0,...runs.map(x=>x.length))))};
+   const children=n=>[...n.childNodes].map(render).join("");
+   function list(n,depth=0){
+     let i=Number(n.getAttribute("start")||1),out=[];
+     for(const item of n.children){
+       if(item.tagName!=="LI")continue;
+       const marker=n.tagName==="OL"?(i++)+". ":"- ";
+       const body=[...item.childNodes].filter(x=>!["UL","OL"].includes(x.tagName)).map(render).join("").trim();
+       const indent=" ".repeat(depth),continuation=indent+" ".repeat(marker.length);
+       out.push(indent+marker+body.replace(/\n/g,"\n"+continuation));
+       for(const nested of item.children)if(["UL","OL"].includes(nested.tagName))out.push(list(nested,depth+marker.length));
+     }
+     return out.join("\n");
+   }
+   function render(n){
+     if(n.nodeType===Node.TEXT_NODE)return raw(n).replace(/\s+/g," ");
+     if(n.nodeType!==Node.ELEMENT_NODE)return "";
+     const tag=n.tagName;
+     if(tag==="BR")return "\n";
+     if(tag==="PRE"){
+       const code=n.querySelector("code"),text=raw(code||n).replace(/\n$/,""),f=fence(text);
+       const lang=[...(code?.classList||[])].find(x=>/^language-[a-zA-Z0-9_+#.-]{1,30}$/.test(x))?.slice(9)||"";
+       return "\n\n"+f+lang+"\n"+text+"\n"+f+"\n\n";
+     }
+     if(tag==="CODE"){
+       const text=raw(n),f="`".repeat(1+Math.max(0,...(text.match(/`+/g)||[]).map(x=>x.length)));
+       return f+(text.startsWith("`")||text.endsWith("`")?" "+text+" ":text)+f;
+     }
+     if(tag==="UL"||tag==="OL")return "\n\n"+list(n)+"\n\n";
+     if(tag==="TABLE"){
+       const rows=[...n.rows].map(r=>[...r.cells].map(c=>children(c).trim().replace(/\|/g,"\\|").replace(/\n+/g," ")));
+       if(!rows.length)return "";
+       const width=Math.max(...rows.map(r=>r.length)),line=r=>"| "+Array.from({length:width},(_,i)=>r[i]||"").join(" | ")+" |";
+       const header=n.querySelector("thead")||n.rows[0].querySelector("th");
+       return "\n\n"+[line(header?rows.shift():Array(width).fill("")),line(Array(width).fill("---")),...rows.map(line)].join("\n")+"\n\n";
+     }
+     const t=children(n);
+     if(["STRONG","B"].includes(tag))return wrap(t,"**");
+     if(["EM","I"].includes(tag))return wrap(t,"*");
+     if(["DEL","S","STRIKE"].includes(tag))return wrap(t,"~~");
+     if(tag==="A"){const href=safeURL(n.getAttribute("href")||"");return href&&t.trim()?"["+t.trim().replace(/\]/g,"\\]")+"]("+href+")":t}
+     if(/^H[1-6]$/.test(tag))return "\n\n"+"#".repeat(Number(tag[1]))+" "+t.trim()+"\n\n";
+     if(tag==="BLOCKQUOTE")return "\n\n"+t.trim().split("\n").map(x=>"> "+x).join("\n")+"\n\n";
+     if(tag==="HR")return "\n\n---\n\n";
+     if(["P","DIV","SECTION","ARTICLE","FIGCAPTION","DL","DT","DD"].includes(tag))return t.trim()?"\n\n"+t.trim()+"\n\n":"";
+     return t;
+   }
+   // Normalize block spacing outside fenced code, leaving code indentation untouched.
+   const lines=render(root).trim().split("\n"),out=[];let codeFence="";
+   for(let line of lines){
+     const f=line.match(/^(`{3,})/);
+     if(f){if(!codeFence)codeFence=f[1];else if(f[1].length>=codeFence.length)codeFence="";out.push(line);continue}
+     if(codeFence){out.push(line);continue}
+     line=line.replace(/[ \t]+$/,"");
+     if(!line&&out.length&&out.at(-1)==="")continue;
+     out.push(line);
+   }
+   return out.join("\n").trim();
+ }
  function responseInfo(e,extra=[]){
    if(e.closest(reasoningUI)||extra.some(x=>x===e||x.contains(e)))return {text:"",pending:visible(e)};
    const excluded='button,[role=button],script,style,svg,[hidden],[aria-hidden=true],[data-webbridge-ui],'+reasoningUI;
    const clone=e.cloneNode(true);
    const original=[...e.querySelectorAll("*")],copied=[...clone.querySelectorAll("*")];
-   for(let i=original.length-1;i>=0;i--)if(extra.includes(original[i])||original[i].matches(excluded)||getComputedStyle(original[i]).display==="none"||getComputedStyle(original[i]).visibility==="hidden")copied[i].remove();
-   const parts=[];
-   function walk(n){if(n.nodeType===Node.TEXT_NODE){parts.push(n.textContent);return}if(n.nodeType!==Node.ELEMENT_NODE)return;const block=/^(P|DIV|LI|PRE|H[1-6]|BLOCKQUOTE|BR|TR)$/.test(n.tagName);if(block)parts.push('\n');n.childNodes.forEach(walk);if(block)parts.push('\n')}
-   // Preserve the browser's whitespace rendering when no UI needs to be removed.
-   const text=(!e.querySelector(excluded)&&original.length===clone.querySelectorAll("*").length?(e.innerText||e.textContent||""): (walk(clone),parts.join('').replace(/\n{3,}/g,'\n\n'))).trim();
+   for(let i=original.length-1;i>=0;i--)if(extra.includes(original[i])||original[i].matches(excluded)||isCitation(original[i])||getComputedStyle(original[i]).display==="none"||getComputedStyle(original[i]).visibility==="hidden")copied[i].remove();
+   // Plain unstructured elements can carry original Markdown as text. Use the
+   // structural converter only where there is meaningful HTML or excluded UI.
+   const structured=clone.querySelector("p,div,ul,ol,li,strong,b,em,i,a,pre,code,h1,h2,h3,h4,h5,h6,blockquote,table,br,hr,del,s");
+   const text=(structured?toMarkdown(clone):original.length===clone.querySelectorAll("*").length?(e.innerText||e.textContent||""):clone.textContent||"").trim();
    if(transientText(text))return {text:"",pending:true};
    return {text,pending:!text&&[...e.querySelectorAll(reasoningUI)].some(visible)};
  }
@@ -312,7 +383,12 @@
    if(candidates.length===1)return candidates[0];
    try{
      const match=resolve(args.elements.stop),e=match.matches[0];
-     if(!named(e)&&!/^#[^ ]+$|\[(?:data-testid|data-test|aria-label|title)=/.test(match.selector))return null;
+     if(!named(e)){
+       const stopIcon=knownStopIcon(e,args.elements.stop);
+       const sendIcon=knownStopIcon(e,args.elements.send);
+       if(stopIcon&&!sendIcon)return active(e)?e:null;
+       if(!/^#[^ ]+$|\[(?:data-testid|data-test|aria-label|title)=/.test(match.selector))return null;
+     }
      if(!active(e)||/\bsend\b|composer-send|ارسال/iu.test(identity(e))||(!named(e)&&send===e))return null;
      return e;
    }catch{return null}
@@ -342,17 +418,24 @@
    return !!sig.icon&&[loc,...(loc.hints||[])].some(g=>g.signature?.icon===sig.icon&&g.signature?.icon);
  }
  async function submit(args){
+   let lastError="";
    for(let i=0;i<35;i++){
      context=phaseFor(args);let e;
-     try{e=find(args.elements.send)}catch{}
+     try{e=find(args.elements.send)}catch(err){lastError=err.message}
      if(e&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!stopIdentity(e)&&!knownStopIcon(e,args.elements.stop)&&!e.closest('[inert]')&&getComputedStyle(e).pointerEvents!=='none'){
-       const timer=setTimeout(()=>{cancel=null;if(e.isConnected&&!stopIdentity(e)&&!knownStopIcon(e,args.elements.stop)&&!e.disabled&&e.getAttribute("aria-disabled")!=="true")e.click()},30);
-       cancel=()=>{clearTimeout(timer);cancel=null};
-       return {submitted:true}
+       // Resolve again immediately before clicking. A framework may have swapped
+       // the icon/control after filling the composer. Never acknowledge a vanished target.
+       let current;try{current=find(args.elements.send)}catch(err){lastError=err.message;await sleep(100);continue}
+       if(current!==e||!e.isConnected){await sleep(100);continue}
+       const input=find(args.elements.input),value=input.isContentEditable?input.textContent:input.value;
+       if(value!==args.prompt)throw Error("Composer text changed before submission; message not sent");
+       if(stopControl(args))throw Error("Website is still generating; message not sent");
+       e.click();
+       return {submitted:true};
      }
      await sleep(100);
    }
-   throw Error('Send control not found or disabled on current page');
+   throw Error('Send control not found or disabled on current page'+(lastError?': '+lastError:''));
  }
  async function chat(args,id){
    const elements=args.elements, input=find(elements.input), send=find(elements.send);
