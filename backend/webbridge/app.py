@@ -108,6 +108,23 @@ def create_app(settings: Settings | None = None):
             await registry.close(client_id)
             return view(client)
 
+    @app.delete("/api/clients/{client_id}",dependencies=[Depends(admin)])
+    async def delete_client(client_id:str):
+        async with auth_lock, sessions() as db:
+            client=await db.get(BrowserClient,client_id)
+            if not client:raise HTTPException(404,"Client not found")
+            if any(m["client_id"]==client_id for m in await bridge.models()):
+                raise HTTPException(409,"Client still has models. Delete or move them first.")
+            client.revoked=True
+            await db.commit()
+            await registry.close(client_id)
+            # Check again after closing the authenticated connection.
+            if any(m["client_id"]==client_id for m in await bridge.models()):
+                raise HTTPException(409,"Client still has models. Delete or move them first.")
+            await db.delete(client)
+            await db.commit()
+        return {"status":"deleted"}
+
     from .automation import Bridge
     bridge = Bridge(app, sessions, registry, admin)
     from .studio import Studio

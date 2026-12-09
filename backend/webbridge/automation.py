@@ -97,6 +97,20 @@ class WorkflowInput(BaseModel):
 class ActionInput(BaseModel):
     value: str = Field(default="",max_length=5000)
 
+class SiteDelete(BaseModel):
+    origin: str = Field(max_length=2048)
+    models: list[str] = Field(min_length=1,max_length=500)
+
+def website_origin(value):
+    try:
+        u=urlsplit(value)
+        if u.scheme not in {"http","https"} or not u.hostname or u.username or u.password:return None
+        port=u.port
+        host=u.hostname
+        if ":" in host:host="["+host+"]"
+        return u.scheme+"://"+host+(":"+str(port) if port and port!={"http":80,"https":443}[u.scheme] else "")
+    except ValueError:return None
+
 class ReassignInput(BaseModel):
     client_id: str
 
@@ -368,17 +382,65 @@ class Bridge:
                 m["tab_id"]=opened.get("tab_id");m["version"]+=1
                 await self.save(m);return m
 
-        @app.delete("/api/models/{name}",dependencies=auth)
-        async def delete_model(name:str):
+        async def remove_model(name):
+            if self.locks[name].locked():raise HTTPException(409,"Model is busy. Cancel or wait before deleting.")
             async with self.locks[name]:
                 m=await self.get(name)
+                tab_closed=False
                 if m["client_id"] in self.registry.items:
-                    try:await self.rpc(m,"close",timeout=10)
+                    try:
+                        await self.rpc(m,"close",timeout=10)
+                        tab_closed=True
                     except HTTPException:pass
                 async with self.sessions() as db:
+                    rows=(await db.execute(text("SELECT id,scope FROM api_keys WHERE revoked=:revoked"),{"revoked":False})).all()
+                    revoked=0
+                    for row in rows:
+                        if name in json.loads(row.scope):
+                            await db.execute(text("UPDATE api_keys SET revoked=:revoked WHERE id=:id"),{"revoked":True,"id":row.id})
+                            revoked+=1
                     await db.execute(text("DELETE FROM web_models WHERE name=:name"),{"name":name})
                     await db.commit()
-                return {"status":"deleted"}
+                return {"name":name,"tab_closed":tab_closed,"revoked_keys":revoked}
+
+        @app.delete("/api/models/{name}",dependencies=auth)
+        async def delete_model(name:str):
+            return {"status":"deleted",**await remove_model(name)}
+
+        @app.post("/api/sites/delete",dependencies=auth)
+        async def delete_site(data:SiteDelete):
+            origin=website_origin(data.origin)
+            if not origin:raise HTTPException(422,"Invalid website origin")
+            names=sorted(m["name"] for m in await self.models() if website_origin(m["url"])==origin)
+            if not names:raise HTTPException(404,"Website not found")
+            if names!=sorted(set(data.models)):raise HTTPException(409,"Website models changed. Refresh and confirm again.")
+            if any(self.locks[n].locked() for n in names):raise HTTPException(409,"Model is busy. Cancel or wait before deleting.")
+            results=[]
+            for name in names:
+                try:results.append(await remove_model(name))
+                except HTTPException as e:
+                    return {"status":"partial","deleted":results,"error":str(e.detail)}
+            return {"status":"deleted","deleted":results}
+
+        @app.delete("/api/models/{name}/elements/{role}",dependencies=auth)
+        async def delete_element(name:str,role:str):
+            if self.locks[name].locked():raise HTTPException(409,"Model is busy. Cancel or wait before deleting.")
+            async with self.locks[name]:
+                m=await self.get(name)
+                if role not in m["elements"]:raise HTTPException(404,"Element not found")
+                del m["elements"][role]
+                m["status"]="draft";m["validation"]=[];m["version"]+=1
+                await self.save(m);return m
+
+        @app.delete("/api/models/{name}/workflows/{action}",dependencies=auth)
+        async def delete_workflow(name:str,action:str):
+            if self.locks[name].locked():raise HTTPException(409,"Model is busy. Cancel or wait before deleting.")
+            async with self.locks[name]:
+                m=await self.get(name)
+                if action not in m.get("workflows",{}):raise HTTPException(404,"Action not found")
+                del m["workflows"][action]
+                m["status"]="draft";m["validation"]=[];m["version"]+=1
+                await self.save(m);return m
 
         @app.post("/api/models/{name}/record",dependencies=auth)
         async def record(name:str,data:WorkflowInput):
@@ -450,6 +512,23 @@ class Bridge:
                 await db.commit()
                 if not result.rowcount:raise HTTPException(404,"API key not found")
             return {"status":"revoked"}
+
+        @app.delete("/api/keys/{key_id}",dependencies=auth)
+        async def delete_key(key_id:str):
+            async with self.sessions() as db:
+                result=await db.execute(text("DELETE FROM api_keys WHERE id=:id"),{"id":key_id})
+                if not result.rowcount:raise HTTPException(404,"API key not found")
+                await db.commit()
+            self.key_rate.pop(key_id,None)
+            return {"status":"deleted"}
+
+        @app.delete("/api/events",dependencies=auth)
+        async def clear_events():
+            if self.pending:raise HTTPException(409,"Operations are active. Cancel or wait before clearing logs.")
+            async with self.sessions() as db:
+                result=await db.execute(text("DELETE FROM execution_events"))
+                await db.commit()
+                return {"status":"deleted","count":result.rowcount}
 
         @app.get("/v1/models")
         async def api_models(scope=Depends(self.api_access)):

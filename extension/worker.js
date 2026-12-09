@@ -184,8 +184,8 @@ async function rpc(ws,m){
     const result=await startSession(job,m.args);reply("rpc_result",{result});return;
   }
   if(["capture","record"].includes(m.command))await chrome.tabs.update(prev,{active:true});
-  await chrome.scripting.executeScript({target:{tabId:prev},files:["agent.js"]});
-  const result=await chrome.tabs.sendMessage(prev,{type:"agent_command",id:m.id,command:m.command,args:m.args});
+  await chrome.scripting.executeScript({target:{tabId:prev},files:["i18n.js","agent.js"]});
+  const result=await chrome.tabs.sendMessage(prev,{type:"agent_command",id:m.id,command:m.command,args:m.args,language:(await storage.get("wb_language")).wb_language});
   if(result?.error)throw Error(result.error);
   reply("rpc_result",{result:result.result});
  }catch(e){reply("rpc_error",{error:e.message||"Browser operation failed"})}
@@ -249,7 +249,7 @@ async function studioFrame(sender,m){
    const hiding=["local_capture","local_record"].includes(m.operation);
    if(hiding)await chrome.tabs.sendMessage(tabId,{type:"studio_host",operation:"visibility",data:{visible:false}},{frameId:0});
    try{
-     const result=await chrome.tabs.sendMessage(tabId,{type:"studio_local",operation:m.operation,data},{frameId:0});
+     const result=await chrome.tabs.sendMessage(tabId,{type:"studio_local",operation:m.operation,data,language:(await storage.get("wb_language")).wb_language},{frameId:0});
      if(result?.error)throw Error(result.error);
      return result?.result;
    }finally{
@@ -263,7 +263,7 @@ async function launchStudio(tabId){
  if(!["https:","http:"].includes(u.protocol)||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Grant this website access first");
  if(state.status!=="connected")throw Error("Connect to WebBridge first");
  studioTabs.add(tab.id);studioOrigins.set(tab.id,u.origin);await chrome.storage.session.set({["studio_"+tab.id]:u.origin});
- await chrome.scripting.executeScript({target:{tabId:tab.id},files:["agent.js","studio.js"]});
+ await chrome.scripting.executeScript({target:{tabId:tab.id},files:["i18n.js","agent.js","studio.js"]});
  const deadline=Date.now()+6000;
  while(Date.now()<deadline){
    if(frameReady.has(tabId)){await chrome.action.setBadgeText({tabId,text:""});return}
@@ -345,7 +345,7 @@ async function agentCall(job,command,args,retry=true){
  let r;
  try{r=await send()}catch(e){
    if(!retry)throw e;
-   await chrome.scripting.executeScript({target:{tabId:job.tab},files:["agent.js"]});
+   await chrome.scripting.executeScript({target:{tabId:job.tab},files:["i18n.js","agent.js"]});
    r=await send();
  }
  if(!r)throw Error("Website did not respond");

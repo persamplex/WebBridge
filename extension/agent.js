@@ -5,6 +5,9 @@
  const sleep = ms => new Promise(r=>setTimeout(r,ms));
  const safe = e => e && !e.closest('input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete*=cc-]');
  const visible=e=>safe(e)&&e.isConnected&&e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden],[aria-hidden=true]');
+ let uiLang="en";const tr=x=>globalThis.WB_I18N?.translate(x,uiLang)||x;
+ const roleLabels={input:"Message input",send:"Send button",response:"Assistant response",stop:"Stop generation",completion:"Completion indicator",new_chat:"New chat",private_chat:"Private chat",private_indicator:"Private mode indicator"};
+ const roleLabel=role=>uiLang==="fa"?tr(roleLabels[role]||role):role.replace("_"," ");
  const docId=crypto.randomUUID(),ids=new WeakMap();let seq=0,context='any';
  const control='button,a,input,textarea,select,[role=button],[role=menuitem],[role=combobox],[contenteditable=true]';
  const esc=CSS.escape;
@@ -77,16 +80,16 @@
      box.dataset.webbridgeUi='capture';label.dataset.webbridgeUi='capture';
      box.style.cssText='all:initial;transition:all 70ms ease-out;position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #53e6c6;background:#53e6c620;border-radius:4px;box-shadow:0 0 0 3px #10182850';
      label.style.cssText='all:initial;position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#111b2c;color:#fff;padding:12px 16px;font:600 13px system-ui;border:1px solid #53e6c6;border-radius:12px;box-shadow:0 8px 40px #0005';
-     const hint=document.createElement('span');hint.textContent='WebBridge · Select '+role.replace('_',' ')+' · Esc to cancel';
-     abort.textContent='Cancel';abort.style.cssText='margin-left:10px;padding:5px 8px;background:#25384b;color:white;border:1px solid #53667c;border-radius:5px;font:12px system-ui;cursor:pointer';accept.textContent='Select highlighted';accept.style.cssText='margin-left:10px;padding:5px 8px;background:#65e4c6;color:#102e28;border:0;border-radius:5px;font:600 12px system-ui;cursor:pointer';label.append(hint,accept,abort);
-     document.documentElement.append(box,label);
+     const hint=document.createElement('span');hint.textContent=tr("WebBridge · Select ")+roleLabel(role)+tr(" · Esc to cancel");
+     abort.textContent=tr("Cancel");abort.style.cssText='margin-left:10px;padding:5px 8px;background:#25384b;color:white;border:1px solid #53667c;border-radius:5px;font:12px system-ui;cursor:pointer';accept.textContent=tr("Select highlighted");accept.style.cssText='margin-left:10px;padding:5px 8px;background:#65e4c6;color:#102e28;border:0;border-radius:5px;font:600 12px system-ui;cursor:pointer';label.append(hint,accept,abort);
+     label.dir=uiLang==="fa"?"rtl":"ltr";document.documentElement.append(box,label);
      const pick=e=>["send","stop","new_chat","private_chat"].includes(role)?(e.closest(control)||e):role==="input"?(e.closest('textarea,input,[contenteditable=true],[contenteditable=plaintext-only]')||e):role==="response"?(e.closest('[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"],.markdown,.prose,[data-testid*="assistant"]')||e):e;
-     function draw(e){selected=e;if(!roleMatch(e,role)){box.style.opacity='0';hint.textContent=role==='response'?'Select response text, not a control · Esc to cancel':'Select a compatible element · Esc to cancel';return}box.style.opacity='1';const r=e.getBoundingClientRect();Object.assign(box.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});hint.textContent='WebBridge · Select '+role.replace('_',' ')+' · Esc to cancel'+(role==='response'?' · ↑ parent / ↓ child':'')}
+     function draw(e){selected=e;if(!roleMatch(e,role)){box.style.opacity='0';hint.textContent=role==='response'?tr("Select response text, not a control · Esc to cancel"):tr("Select a compatible element · Esc to cancel");return}box.style.opacity='1';const r=e.getBoundingClientRect();Object.assign(box.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});hint.textContent=tr("WebBridge · Select ")+roleLabel(role)+tr(" · Esc to cancel")+(role==='response'?tr(" · ↑ parent / ↓ child"):'')}
      function move(e){if(e.target.closest('[data-webbridge-ui]'))return;if(e.target!==hovered){hovered=e.target;level=0;draw(pick(hovered))}}
      function cleanup(){clearTimeout(timer);clearInterval(watch);box.remove();label.remove();window.removeEventListener('pointermove',move,true);window.removeEventListener('click',click,true);window.removeEventListener('keydown',key,true);window.removeEventListener('pagehide',leave);cancel=null}
      function fail(msg){cleanup();reject(Error(msg))}
      function leave(){fail('Page changed. Capture again on the current page.')}
-     function choose(target){if(!target||!roleMatch(target,role)){hint.textContent='Hover a compatible element first';return}const result=selectors(target,role);if(!result.selectors.length){hint.textContent='No reusable selector. Press ↑ to choose a stable response container.';return}cleanup();resolve(result)}
+     function choose(target){if(!target||!roleMatch(target,role)){hint.textContent=tr("Hover a compatible element first");return}const result=selectors(target,role);if(!result.selectors.length){hint.textContent=tr("No reusable selector. Press ↑ to choose a stable response container.");return}cleanup();resolve(result)}
      function click(e){if(e.target===abort){e.preventDefault();e.stopImmediatePropagation();fail('Capture cancelled');return}if(e.target===accept){e.preventDefault();e.stopImmediatePropagation();choose(selected);return}if(e.target.closest('[data-webbridge-ui]'))return;e.preventDefault();e.stopImmediatePropagation();choose(hovered===e.target&&selected?selected:pick(e.target))}
      function key(e){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();fail('Capture cancelled')}else if(e.key==='Enter'&&selected){e.preventDefault();e.stopImmediatePropagation();choose(selected)}else if(role==='response'&&hovered&&['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();e.stopImmediatePropagation();level=Math.max(0,level+(e.key==='ArrowUp'?1:-1));let t=pick(hovered);for(let n=0;n<level&&t.parentElement;n++)t=t.parentElement;draw(t)}}
      const timer=setTimeout(()=>fail('Capture timed out'),45000);
@@ -202,12 +205,12 @@
      const steps=[];
      const overlay=document.createElement("div");overlay.dataset.webbridgeUi="record";
      overlay.style.cssText="position:fixed;top:15px;right:15px;z-index:2147483647;background:#132134;color:#e9f2fb;border:1px solid #65e4c6;border-radius:12px;padding:12px;font:13px system-ui;box-shadow:0 6px 25px #0006;display:flex;align-items:center;gap:12px";
-     const label=document.createElement("span");label.textContent="● Recording · 0 steps";
-     const done=document.createElement("button");done.textContent="Finish";done.style.cssText="background:#65e4c6;color:#102e28;border:0;border-radius:7px;padding:8px;cursor:pointer";
-     overlay.append(label,done);document.documentElement.append(overlay);
+     const label=document.createElement("span");label.textContent=tr("● Recording · ")+0+tr(" steps");
+     const done=document.createElement("button");done.textContent=tr("Finish");done.style.cssText="background:#65e4c6;color:#102e28;border:0;border-radius:7px;padding:8px;cursor:pointer";
+     overlay.append(label,done);overlay.dir=uiLang==="fa"?"rtl":"ltr";document.documentElement.append(overlay);
      const add=(e,operation,extra={})=>{
        if(steps.length>=50||!safe(e)||overlay.contains(e)||e.closest("[data-webbridge-ui]")||!visible(e))return;
-       steps.push({operation,target:selectors(e,"action"),...extra});label.textContent="● Recording · "+steps.length+" steps";
+       steps.push({operation,target:selectors(e,"action"),...extra});label.textContent=tr("● Recording · ")+steps.length+tr(" steps");
      };
      const click=e=>{if(!e.isTrusted)return;const t=e.target.closest("button,a,[role=button],select,input[type=checkbox],input[type=radio]");if(t&&!t.matches("select"))add(t,"click")};
      const change=e=>{if(!e.isTrusted)return;if(e.target.matches("select"))add(e.target,"select");else if(e.target.matches("textarea,input[type=text],input:not([type]),input[type=search]"))add(e.target,"fill")};
@@ -258,6 +261,7 @@
  chrome.runtime.onMessage.addListener((m,s,reply)=>{
    if(s.id!==chrome.runtime.id)return;
    if(m.type==="studio_local"){
+     uiLang=m.language==="fa"?"fa":"en";
      context=m.data?.session?phaseFor(m.data):m.data?.phase||"any";
      if(cancel){reply({error:"Tab is busy"});return}
      let work;
@@ -274,6 +278,7 @@
    }
    if(m.type==='agent_cancel'){cancel?.();return}
    if(m.type!=='agent_command')return;
+   uiLang=m.language==="fa"?"fa":"en";
    context=m.args?.session?phaseFor(m.args):'any';
    if(cancel&&m.command!=='chat_snapshot'){reply({error:'Tab is busy'});return}
    const task=m.command==='chat_prepare'?prepare(m.args):m.command==='chat_submit'?submit(m.args):m.command==='chat_snapshot'?Promise.resolve(snapshot(m.args)):m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));

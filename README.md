@@ -18,7 +18,7 @@ docker run -d --name webbridge --restart unless-stopped --env-file server.env -p
 
 Serve the container behind an HTTPS reverse proxy that strips the /webbridge prefix, passes the HTTPS scheme and supports WebSocket upgrades and unbuffered SSE. See deploy/nginx.example.conf. The image is configured for a /webbridge deployment. In local development, the original FastAPI/Vite workflow can be used without the prefix; set WEBBRIDGE_ALLOW_LOCAL_WS=true for loopback only.
 
-## Browser setup (v0.5.0)
+## Browser setup (v0.5.1)
 
 1. Open the dashboard and sign in with the fixed administrator password. Create a Browser client and copy its connection URL and one-time key.
 2. Download and extract the extension ZIP; enable Developer mode on chrome://extensions and Load unpacked. Reload the existing unpacked extension on upgrades to preserve its settings.
@@ -60,3 +60,10 @@ OpenAI-compatible text responses and SSE are supported. Multiple text messages a
 ## Tests
 
 `cd backend && pip install -e '.[test]' && alembic upgrade head && pytest`. Dashboard: `cd dashboard && npm install && npm run build`. Extension: run node --check on worker.js, popup.js, agent.js. A real Chromium fixture was exercised for login, popup persistence, WSS, tab creation, visual capture, two-prompt validation, workflow recording/replay, functional health, scoped API, SSE, export and revocation. The v0.4 Studio test additionally covered extension-based creation, on-page capture, primary failure, a captured alternate locator, validation through the alternate, real WSS RTT, and an API request through the alternate. The fixture used a pregranted localhost origin; website permission prompt and third-party production sites require manual verification.
+
+
+### Persian interface and dashboard administration (v0.5.1)
+
+Use the language switch in the web dashboard, extension popup or Studio to select English or Persian. Persian uses RTL layout. Dashboard language is stored locally in the browser; popup and Studio share the extension language preference. Technical identifiers, URLs, credentials, selectors and website response content are not translated. Unrecognized diagnostic messages may remain in English.
+
+The Websites view groups registered models by website origin. Administrators may delete individual models or confirm deletion of all listed models for an origin. This removes WebBridge configuration, not the original website account or chat history. Model deletion attempts to close its managed tab when the client is online and revokes API keys explicitly scoped to that model (including multi-model keys containing it). Unrestricted keys remain unrestricted. A client with dependent models must have those models moved or deleted before it can be deleted. API keys can be permanently deleted independently of revocation. Captured mappings and recorded actions can be removed from model details; this returns the model to draft. Execution logs can be cleared when no execution is active. Creation and capture remain in Studio. Busy models cannot be deleted until execution is finished or cancelled.
