@@ -19,3 +19,5 @@ Run workflow_v60_smoke.py in an isolated Chromium and test database to exercise 
 Run adaptive_v61_smoke.py in an isolated browser to verify custom control capture, high-sensitivity matching after DOM replacement, rejection of duplicate candidates, validation and API submission.
 
 Run ttl_v62_smoke.py with an isolated browser and database. It covers Persian HTML-to-Markdown conversion, multiple live SSE content deltas before completion, TTL protection during generation, managed-tab expiry, history reconstruction, and disabled TTL.
+
+Run json_v63_smoke.py in an isolated browser and test database to cover local JSON normalization, format-only repair, tool_call SSE, caller tool-result continuation, bounded error and ordinary live Markdown regression.

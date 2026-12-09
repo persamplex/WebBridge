@@ -3,7 +3,11 @@ import logging
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from fastapi import FastAPI, Depends, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Request, FastAPI, Depends, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
@@ -45,6 +49,21 @@ def create_app(settings: Settings | None = None):
         await engine.dispose()
 
     app = FastAPI(title="WebBridge", version="0.1.0", lifespan=lifespan)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def api_error(request:Request,exc:StarletteHTTPException):
+        if not request.url.path.startswith("/v1/"):
+            return await http_exception_handler(request,exc)
+        message=str(exc.detail)
+        code="invalid_model_response" if message.startswith("Structured response") else {401:"invalid_api_key",403:"access_denied",404:"model_not_found",429:"rate_limit_exceeded",422:"invalid_request",409:"browser_error",503:"browser_offline",504:"timeout"}.get(exc.status_code,"server_error")
+        return JSONResponse(status_code=exc.status_code,headers=exc.headers,content={"error":{"message":message,"type":"invalid_request_error" if exc.status_code<500 else "server_error","param":None,"code":code},"detail":message})
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_api_request(request:Request,exc:RequestValidationError):
+        if not request.url.path.startswith("/v1/"):
+            return await request_validation_exception_handler(request,exc)
+        first=exc.errors()[0];param=".".join(str(x) for x in first.get("loc",()) if x!="body")
+        return JSONResponse(status_code=400,content={"error":{"message":first["msg"],"type":"invalid_request_error","param":param or None,"code":"invalid_request"}})
 
     from .auth import AdminAuth
     auth = AdminAuth(app, settings)

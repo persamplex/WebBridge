@@ -4,7 +4,7 @@ import {t,lang,translateError} from "./i18n";
 type Model={name:string;status:string;client_id:string;url:string;source_model?:string;account_profile?:boolean;workflows?:Record<string,{operation:string}[]>};
 type Client={id:string;status:string;name:string};
 type Turn={id:number;role:"user"|"assistant";text:string;state?:string;reasoning?:string;phase?:string;stop?:boolean;action?:string;step?:number;total?:number;operation?:string;stepStatus?:string;trace?:string[]};
-const phaseLabel=(phase?:string)=>t(({preparing:"Preparing conversation…",preparing_message:"Preparing message…",workflow:"Configuring website…",sending:"Sending message…",recovering:"Recovering website…",thinking:"Thinking…",responding:"Generating answer…",generating:"Website generating…",waiting:"Waiting for response…"} as Record<string,string>)[phase||""]||"Waiting for response…");
+const phaseLabel=(phase?:string)=>t(({preparing:"Preparing conversation…",repairing:"Repairing model response…",preparing_message:"Preparing message…",workflow:"Configuring website…",sending:"Sending message…",recovering:"Recovering website…",thinking:"Thinking…",responding:"Generating answer…",generating:"Website generating…",waiting:"Waiting for response…"} as Record<string,string>)[phase||""]||"Waiting for response…");
 type Timing={first:number|null;total:number|null;chunks:number};
 export function Playground({models,clients,initialModel,onModels}:{models:Model[];clients:Client[];initialModel:string;onModels:()=>void}){
  const ready=models.filter(m=>m.status==="ready");

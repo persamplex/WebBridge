@@ -1,4 +1,5 @@
 from .streaming import AppendOnly
+from . import json_bridge as jb
 """Constrained browser RPC, persistent web models, validation and chat API."""
 import asyncio
 import hashlib
@@ -212,6 +213,8 @@ class ProfileInput(BaseModel):
     account: bool = False
 
 class ChatOptions(BaseModel):
+    json_bridge: bool = False
+    repair_attempts: int = Field(default=1,ge=0,le=1)
     conversation_id: str | None = Field(default=None,min_length=1,max_length=128,pattern=r"^[a-zA-Z0-9_.:-]+$")
     account: str | None = Field(default=None,max_length=80)
     new_chat: bool = False
@@ -222,6 +225,11 @@ class ChatOptions(BaseModel):
     actions: dict[str,str] = Field(default_factory=dict,max_length=20)
 
 class ChatInput(BaseModel):
+    response_format: dict | None = None
+    tools: list[dict] | None = Field(default=None,max_length=128)
+    tool_choice: str | dict | None = None
+    parallel_tool_calls: bool = True
+    n: int = Field(default=1,ge=1,le=1)
     model: str
     reasoning_effort: str | None = Field(default=None,pattern=r"^(none|minimal|low|medium|high|xhigh)$")
     messages: list[dict] = Field(min_length=1, max_length=100)
@@ -710,13 +718,19 @@ class Bridge:
                 m=target
             if m["status"]!="ready":
                 raise HTTPException(409,"Model must pass validation")
-            if any(msg.get("role") not in {"system","developer","user","assistant"} or not isinstance(msg.get("content"),str) for msg in payload.messages) or payload.messages[-1].get("role")!="user":
-                raise HTTPException(422,"Only text messages ending in a user message are supported")
+            try:
+                payload.messages=jb.normalize_messages(payload.messages)
+                protocol=jb.request_config(payload)
+                if len(jb.dumps(payload.messages))>200000 or len(jb.dumps(payload.tools or []))>150000:raise jb.ProtocolError("Request exceeds browser prompt budget")
+            except (ValueError,RecursionError) as e:
+                raise HTTPException(422,str(e)[:200])
+            structured=protocol["enabled"]
+            protocol_context=structured or any(x["role"]=="tool" or x.get("tool_calls") for x in payload.messages)
             # Conversations are isolated by model AND caller credential. No plaintext history is retained.
             caller=hashlib.sha256((request.headers.get("authorization") or request.cookies.get("wb_session") or "").encode()).hexdigest()
             namespace=caller+":"+m["profile"]
             def history_hash(messages):
-                return hashlib.sha256(json.dumps([{"role":x["role"],"content":x["content"]} for x in messages],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+                return hashlib.sha256(json.dumps(messages,ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()).hexdigest()
             config=m.get("session") or {}
             private=payload.webbridge.private_chat or (not payload.webbridge.new_chat and config.get("strategy")=="private")
             mode="private" if private else "normal"
@@ -726,7 +740,7 @@ class Bridge:
                 previous=self.conversation_history.get((namespace,mode,history_hash(payload.messages[:-1]))) if len(payload.messages)>1 else None
                 conversation=previous if isinstance(previous,str) else str(uuid4())
             prompt=payload.messages[-1]["content"]
-            if not prompt.strip() or len(prompt)>50000 or sum(len(x["content"]) for x in payload.messages)>50000:
+            if not prompt.strip() or len(prompt)>50000 or sum(len(x["content"] or "") for x in payload.messages)>50000:
                 raise HTTPException(422,"Invalid prompt length")
             rid="chatcmpl-"+uuid4().hex
             created=int(datetime.now(timezone.utc).timestamp())
@@ -759,25 +773,48 @@ class Bridge:
                     opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"rebuild_expired":len(payload.messages)>1 and payload.webbridge.history_mode!="append","home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=55)
                     if not opened or not isinstance(opened.get("created"),bool):raise HTTPException(502,"Browser extension must be updated for conversation tabs")
                     message=prompt
-                    if opened["created"] and len(payload.messages)>1 and payload.webbridge.history_mode!="append":
+                    if opened["created"] and len(payload.messages)>1 and payload.webbridge.history_mode!="append" and not protocol_context:
                         message="Conversation supplied by the API client:\n\n"+"\n\n".join(f"{msg['role'].upper()}: {msg['content']}" for msg in payload.messages)
+                    if protocol_context:
+                        # Keep exact caller tool-result IDs and definitions; never forward credentials.
+                        message=jb.prompt(payload.messages,protocol)
+                        if len(message)>200000:raise HTTPException(422,"Structured request exceeds browser prompt budget")
                     for steps,value,action in prepared:
                         await self.rpc(latest,"workflow",{"conversation":conversation,"steps":steps,"value":value,"action":action,"reasoning_preset":action.startswith("reasoning_"),"allow_recovery":True},timeout=120,on_progress=on_progress)
                     if on_progress:await on_progress({"phase":"preparing_message","reasoning":"","stop":False})
-                    answer=await self.rpc(latest,"chat",{"conversation":conversation,"elements":latest["elements"],"prompt":message,"include_reasoning":include_reasoning,"allow_recovery":True},on_delta=on_delta,on_progress=on_progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") or (latest.get("fallback") or {}).get("enabled") else 100)
+                    async def ask(text,delta=None,progress=None):
+                        return await self.rpc(latest,"chat",{"conversation":conversation,"elements":latest["elements"],"prompt":text,"include_reasoning":include_reasoning,"allow_recovery":True},on_delta=delta,on_progress=progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") or (latest.get("fallback") or {}).get("enabled") else 100)
+                    answer=await ask(message,None if protocol_context else on_delta,on_progress)
+                    if protocol_context:
+                        for attempt in range(protocol["repair"]+1):
+                            try:
+                                result,source=jb.normalize_answer(answer,protocol)
+                                await self.event("json_bridge."+("accepted" if not attempt else "repaired"),m["name"],rid,source)
+                                break
+                            except (jb.ProtocolError,RecursionError) as e:
+                                await self.event("json_bridge.rejected",m["name"],rid,str(e)[:160])
+                                if attempt>=protocol["repair"]:raise HTTPException(502,"Structured response could not be repaired: "+str(e)[:160])
+                                await self.event("json_bridge.repair",m["name"],rid,"Format-only correction")
+                                if on_progress:await on_progress({"phase":"repairing","reasoning":"","stop":False})
+                                answer=await ask(jb.repair_prompt(protocol,str(e)[:160]),None,on_progress)
+                    else:
+                        result={"role":"assistant","content":answer,"finish_reason":"stop"}
                     if not payload.webbridge.conversation_id:
-                        signature=(namespace,mode,history_hash(payload.messages+[{"role":"assistant","content":answer}]))
+                        historical={k:v for k,v in result.items() if k not in ("finish_reason","refusal")}
+                        signature=(namespace,mode,history_hash(payload.messages+[historical]))
                         previous=self.conversation_history.get(signature)
                         self.conversation_history[signature]=conversation if previous in (None,conversation) and signature not in self.conversation_history else (conversation if previous==conversation else False)
                         while len(self.conversation_history)>512:self.conversation_history.pop(next(iter(self.conversation_history)))
-                    return answer
+                    return result
             if not payload.stream:
                 reasoning=""
                 async def observe(progress):
                     nonlocal reasoning
                     reasoning=progress["reasoning"]
-                answer=await execute(on_progress=observe)
-                return {"id":rid,"object":"chat.completion","created":created,"model":m["name"],"choices":[{"index":0,"message":{"role":"assistant","content":answer,**({"reasoning_content":reasoning} if include_reasoning and reasoning else {})},"finish_reason":"stop"}]}
+                result=await execute(on_progress=observe)
+                finish=result.pop("finish_reason")
+                if include_reasoning and reasoning:result["reasoning_content"]=reasoning
+                return {"id":rid,"object":"chat.completion","created":created,"model":m["name"],"choices":[{"index":0,"message":result,"finish_reason":finish}]}
             # Live append-only deltas are the default, including reasoning presets.
             # Explicit buffered mode remains available for clients that request it.
             buffered=not playground and payload.webbridge.stream_mode=="buffered"
@@ -790,8 +827,9 @@ class Bridge:
                     except Exception as e: await q.put(("error",str(e.detail) if isinstance(e,HTTPException) else "Execution failed"))
                 task=asyncio.create_task(work())
                 sent="";reasoning="";content_stream=AppendOnly();reason_stream=AppendOnly()
-                def chunk(content=None,finish=None,reason=None):
+                def chunk(content=None,finish=None,reason=None,extra=None):
                     d={"reasoning_content":reason} if reason is not None else {"content":content} if content is not None else ({} if finish else {"role":"assistant"})
+                    if extra:d.update(extra)
                     return "data: "+json.dumps({"id":rid,"object":"chat.completion.chunk","created":created,"model":m["name"],"choices":[{"index":0,"delta":d,"finish_reason":finish}]})+"\n\n"
                 try:
                     yield chunk()
@@ -800,15 +838,25 @@ class Bridge:
                         except TimeoutError:
                             yield ": heartbeat\n\n"; continue
                         if kind=="error":
-                            yield "data: "+json.dumps({"error":{"message":value,"type":"browser_error"}})+"\n\n"; break
+                            yield "data: "+json.dumps({"error":{"message":value,"type":"server_error","code":"invalid_model_response" if value.startswith("Structured response") else "browser_error","param":None}})+"\n\n"; break
                         if kind=="progress":
                             reasoning=value["reasoning"]
                             if playground:
                                 yield "data: "+json.dumps({"webbridge_progress":value})+"\n\n"
-                            elif include_reasoning and not buffered and reasoning:
+                            elif include_reasoning and not buffered and not protocol_context and reasoning:
                                 part=reason_stream.update(reasoning)
                                 if part:yield chunk(reason=part)
                             continue
+                        if kind=="done":
+                            result=value
+                            if protocol_context:
+                                if include_reasoning and reasoning and not playground:yield chunk(reason=reasoning)
+                                if result.get("content") is not None:yield chunk(result["content"])
+                                if result.get("refusal"):yield chunk(extra={"refusal":result["refusal"]})
+                                for index,call in enumerate(result.get("tool_calls",[])):
+                                    yield chunk(extra={"tool_calls":[{"index":index,**call}]})
+                                yield chunk(finish=result["finish_reason"]);break
+                            value=result["content"]
                         if buffered and kind=="delta":continue
                         if playground:
                             if not value.startswith(sent):

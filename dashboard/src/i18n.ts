@@ -678,7 +678,8 @@ const dictionary:Record<string,string>={
   "Conversation tab expired. Start a new conversation or send complete history.": "مهلت تب گفتگو تمام شده است. گفتگوی جدید شروع کنید یا تاریخچه کامل را ارسال کنید.",
   "Conversation tab is expiring; start a new conversation": "تب گفتگو در حال بسته شدن است؛ گفتگوی جدید شروع کنید.",
   "Composer text changed before submission; message not sent": "متن کادر پیام پیش از ارسال تغییر کرد؛ پیام ارسال نشد",
-  "Website is still generating; message not sent": "سایت هنوز در حال تولید است؛ پیام ارسال نشد"
+  "Website is still generating; message not sent": "سایت هنوز در حال تولید است؛ پیام ارسال نشد",
+  "Repairing model response…": "در حال اصلاح قالب پاسخ مدل…"
 };
 export const lang=localStorage.getItem("wb_language")==="fa"?"fa":"en";
 document.documentElement.lang=lang;
