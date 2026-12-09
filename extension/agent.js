@@ -424,14 +424,93 @@
    e.click();return {stopped:true};
 
  }
+ // Rich editors represent line breaks as paragraphs or BR nodes. Compare
+ // their logical plain text, not the concatenated DOM textContent.
+ const normalizedComposer=value=>String(value??"").replace(/\r\n?/g,"\n").replace(/\u00a0/g," ");
+ function composerValues(input){
+   if(!input.isContentEditable)return [input.value??""];
+   const block=e=>e.nodeType===1&&/^(P|DIV|LI|PRE|BLOCKQUOTE|H[1-6])$/.test(e.tagName);
+   function read(node){
+     if(node.nodeType===3)return node.nodeValue||"";
+     if(node.nodeType!==1)return "";
+     if(node.matches("br"))return node.matches(".ProseMirror-trailingBreak")?"":"\n";
+     if(node.matches("[contenteditable=false]"))return node.textContent||"";
+     // An empty paragraph's sole BR is an editor placeholder, not content.
+     if(node.childNodes.length===1&&node.firstChild?.nodeName==="BR"&&block(node))return "";
+     let out="",priorBlock=false,seen=false;
+     for(const child of node.childNodes){
+       if(child.nodeType!==1&&child.nodeType!==3)continue;
+       const isBlock=block(child),part=read(child);
+       if(seen&&(isBlock||priorBlock))out+="\n";
+       out+=part;priorBlock=isBlock;seen=true;
+     }
+     return out;
+   }
+   const structured=read(input);
+   // Text nodes containing literal LF can coexist with rendered block nodes.
+   // Do not accept textContent if it would discard structural line breaks.
+   const values=[structured];
+   if(!input.querySelector("p,div,li,pre,blockquote,h1,h2,h3,h4,h5,h6,br"))values.push(input.textContent||"");
+   return [...new Set(values)];
+ }
+ function composerMatches(input,prompt){
+   return composerValues(input).some(v=>normalizedComposer(v)===normalizedComposer(prompt));
+ }
+ function composerMismatch(input,prompt){
+   const expected=normalizedComposer(prompt),actual=normalizedComposer(composerValues(input)[0]);
+   let i=0;while(i<expected.length&&i<actual.length&&expected[i]===actual[i])i++;
+   return "Composer text changed before submission; message not sent (expected="+expected.length+", actual="+actual.length+", first_difference="+i+")";
+ }
+ function selectComposer(input){
+   input.focus();
+   const selection=window.getSelection(),range=document.createRange();
+   range.selectNodeContents(input);selection.removeAllRanges();selection.addRange(range);
+ }
+ async function writeComposer(input,prompt){
+   if(!input.isContentEditable){
+     input.focus();
+     const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+     Object.getOwnPropertyDescriptor(proto,"value").set.call(input,prompt);
+     input.dispatchEvent(new Event("input",{bubbles:true}));input.dispatchEvent(new Event("change",{bubbles:true}));
+     return;
+   }
+   selectComposer(input);
+   // ProseMirror/Tiptap and other rich editors need an editor transaction,
+   // rather than an assignment to textContent that can be discarded on render.
+   const before=composerValues(input)[0];
+   let handled=false;
+   try{
+     const data=new DataTransfer();data.setData("text/plain",prompt);
+     handled=!input.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true,composed:true}));
+   }catch{}
+   if(handled){await sleep(60);return}
+   if(composerMatches(input,prompt))return;
+   if(composerValues(input)[0]!==before)return;
+   selectComposer(input);
+   let inserted=false;
+   try{inserted=document.execCommand("insertText",false,prompt)}catch{}
+   if(inserted){await sleep(40);return}
+   // A plain contenteditable may not implement native editing commands.
+   // Never mutate a rich editor's DOM as a fallback.
+   if(input.matches(".ProseMirror,.tiptap,[data-lexical-editor=true],[data-slate-editor=true]"))throw Error("Rich editor did not accept paste; message not sent");
+   input.textContent=prompt;
+   input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:prompt}));
+ }
  async function prepare(args){
    context=phaseFor(args);
    const started=performance.now(),input=find(args.elements.input),baseline=snapshot(args),snapshotMs=Math.round(performance.now()-started);
    if(baseline.stop||baseline.thinking)throw Error('Website is still generating. Wait or stop it before sending another message.');
    if(input.disabled||input.readOnly)throw Error('Input unavailable');
-   const pasteStart=performance.now();input.focus();
-   if(input.isContentEditable){input.textContent=args.prompt;input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:args.prompt}))}
-   else{const proto=input instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(input,args.prompt);input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}))}
+   const pasteStart=performance.now();
+   await writeComposer(input,args.prompt);
+   // Wait briefly for the editor framework to commit the transaction.
+   // Do not click Send if the actual message differs, even after normalizing line breaks.
+   let current=input;
+   for(let i=0;i<8;i++){
+     try{current=find(args.elements.input);if(composerMatches(current,args.prompt))break}catch{}
+     await sleep(50);
+   }
+   if(!composerMatches(current,args.prompt))throw Error(composerMismatch(current,args.prompt));
    return {...baseline,prepare_ms:Math.round(performance.now()-started),snapshot_ms:snapshotMs,paste_ms:Math.round(performance.now()-pasteStart)};
  }
  function knownStopIcon(e,loc){
@@ -449,8 +528,8 @@
        // the icon/control after filling the composer. Never acknowledge a vanished target.
        let current;try{current=sendTarget(args)}catch(err){lastError=err.message;await sleep(100);continue}
        if(current!==e||!e.isConnected){await sleep(100);continue}
-       const input=find(args.elements.input),value=input.isContentEditable?input.textContent:input.value;
-       if(value!==args.prompt)throw Error("Composer text changed before submission; message not sent");
+       const input=find(args.elements.input);
+       if(!composerMatches(input,args.prompt))throw Error(composerMismatch(input,args.prompt));
        if(stopControl(args))throw Error("Website is still generating; message not sent");
        e.click();
        return {submitted:true};

@@ -23,3 +23,5 @@ Run ttl_v62_smoke.py with an isolated browser and database. It covers Persian HT
 Run json_v63_smoke.py in an isolated browser and test database to cover local JSON normalization, format-only repair, tool_call SSE, caller tool-result continuation, bounded error and ordinary live Markdown regression.
 
 Run custom_v64_smoke.py in an isolated browser and test database to verify duplicate composer controls, manual response capture, custom High toggle recording, selected-class verification, consecutive API calls and latency events.
+
+Run composer_v65_smoke.py in isolated Chromium and a test database to verify multi-line rich-editor paste, successful tab expiration, and a pre-click text change that prevents submission and releases the failed tab to TTL cleanup.

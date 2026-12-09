@@ -92,7 +92,7 @@ async function connect() {
     if(message.type==="studio_result"){
       const p=studioPending.get(message.id);if(p){studioPending.delete(message.id);clearTimeout(p.timer);message.error?p.reject(Error(message.error)):p.resolve(message.result)}return;
     }
-    if(message.type==="client_settings"||message.type==="heartbeat_ack"){applyTTL(message.tab_ttl_seconds);return;}
+    if(message.type==="client_settings"||message.type==="heartbeat_ack"){applyTTL(message.tab_ttl_seconds);void expireConversations().catch(()=>{});return;}
     if (message.type === "rpc") { void rpc(ws,message); return; }
     if (message.type === "rpc_cancel") { const job=jobs.get(message.id); if(job){
       job.cancelled=true;
@@ -114,6 +114,7 @@ async function connect() {
         if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
         report("connected", {tabCount: tabs.length});
         ws.send(JSON.stringify({type:"heartbeat",tab_count:tabs.length}));
+        void expireConversations().catch(()=>{});
       };
       clearInterval(timer);
       timer = setInterval(heartbeat, 15000);
@@ -318,7 +319,7 @@ async function rpc(ws,m){
  }catch(e){reply("rpc_error",{error:e.message||"Browser operation failed"})}
  finally{const job=jobs.get(m.id);if(job?.stopTask)await job.stopTask;
    if(job?.conversationKey){
-     const lease=m.command==="chat"&&job.submissionAttempted&&terminal?.type!=="rpc_result"?120000:m.command==="workflow"&&terminal?.type==="rpc_result"?15000:0;
+     const lease=m.command==="chat"&&(job.submitted||job.submissionAttempted)&&terminal?.type!=="rpc_result"?120000:m.command==="workflow"&&terminal?.type==="rpc_result"?15000:0;
      await touchConversation(job.conversationKey,job.tab,job.origin,lease).catch(()=>{});
    }
    jobs.delete(m.id);
@@ -526,7 +527,11 @@ async function runChat(job,args,reply){
  const sendStarted=Date.now();
  job.submissionAttempted=true;
  try{await agentCall(job,"chat_submit",args,false)}catch(e){
-   if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
+   if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message)){
+     // These agent errors are emitted before the click, not after it.
+     if(/message not sent|Send control not found or disabled|Missing locator|Input unavailable/i.test(e.message))job.submissionAttempted=false;
+     throw e;
+   }
    // The click may have navigated the document; never submit a second time.
  }
  job.submitted=true;job.submitAt=Date.now();
