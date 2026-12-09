@@ -1,16 +1,35 @@
 {
   "manifest_version": 3,
   "name": "WebBridge",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "minimum_chrome_version": "116",
   "permissions": [
     "storage",
-    "alarms"
+    "alarms",
+    "tabs",
+    "scripting"
   ],
   "background": {
     "service_worker": "worker.js"
   },
   "action": {
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA16YqODT0YlnIxdCZyVgs4TELXX19LbGoemsVI2lXjhfcNkG1PK/EU0sx4ejH7+80T0sfyrMLI5biD2j7V/koEAhTABVaa10VC4UjiB1p3d1UQ0EV9AP1Pl3Q2H/BT4YQXDGRJafq3sbkkwqxicvCVgiGEZnqJ76h7RYqyYApQ7s9rx+cz3+wfjTs74w7j38Xis6/KSoNDN9Nle6vu59aHippu3j82w2B7XcPpF3FpyBwhXU5MQTSZULJZOkipQm7LVr9Vqi/KTmf4lxiPSRMeWB3G4gLFrJP8NEoQZ0dkIf4XatzFJVpcXl91toaL4kKPFQqYPY1qMlRKpyZLWGWrwIDAQAB",
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
   }
 }

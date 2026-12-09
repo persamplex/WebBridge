@@ -5,3 +5,6 @@ __pycache__/
 *.db
 node_modules/
 dist/
+
+server.env
+runtime-data/

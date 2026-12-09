@@ -1,35 +1,50 @@
 # WebBridge
 
-Universal Web-to-API platform. **Phase 1 foundation, not a complete Web-to-API implementation.**
+A self-hosted browser-to-API workspace. WebBridge runs websites through a Chrome MV3 extension in user-authorized tabs, using saved DOM locators and deterministic actions rather than an AI planner.
 
-## Local development
+## Quick start (Docker)
 
-Requirements: Python 3.13+, Node 22+, Chrome 116+; Docker optional. Start PostgreSQL with `docker compose up -d` or use the default local SQLite database. PostgreSQL example credentials are for loopback development only.
+Create a persistent data directory and one fixed administrator secret. Keep this secret and the environment file outside Git; do not generate a replacement on each deployment.
 
-From backend/:
 ```sh
-python -m venv .venv
-source .venv/bin/activate
-pip install -e '.[test]'
-export WEBBRIDGE_ADMIN_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-export WEBBRIDGE_ALLOW_LOCAL_WS=true
-# Optional: export WEBBRIDGE_DATABASE_URL=postgresql+asyncpg://webbridge:local-dev-password@127.0.0.1:5432/webbridge
-alembic upgrade head
-uvicorn webbridge.app:create_app --factory --host 127.0.0.1 --port 8000 --ws-max-size 16384
+mkdir -p ./runtime-data
+chmod 700 ./runtime-data
+printf 'WEBBRIDGE_ADMIN_TOKEN=%s\nWEBBRIDGE_EXTENSION_ORIGINS=chrome-extension://%s\n' "$(openssl rand -hex 32)" "$(cat deploy/extension-id.txt)" > server.env
+chmod 600 server.env
+sudo chown 10001:10001 ./runtime-data
+docker build --build-arg WEBBRIDGE_PUBLIC_URL=https://YOUR_HOST/webbridge/ -t webbridge:local .
+docker run -d --name webbridge --restart unless-stopped --env-file server.env -p 127.0.0.1:19497:8000 -v "$PWD/runtime-data:/data" --security-opt no-new-privileges --cap-drop ALL webbridge:local
 ```
 
-Keep the generated admin token from your shell (`echo "$WEBBRIDGE_ADMIN_TOKEN"` locally). In dashboard/, run `npm install && npm run dev` and open the printed local URL. Enter the admin token; create a browser client and copy its one-time key. In Chrome, open chrome://extensions, enable Developer mode, Load unpacked, choose extension/. Enter http://127.0.0.1:8000 and the client key in the popup. Refresh the dashboard to see its connection and tab count. Rotate or revoke the client key from the dashboard.
+Serve the container behind an HTTPS reverse proxy that strips the /webbridge prefix, passes the HTTPS scheme and supports WebSocket upgrades and unbuffered SSE. See deploy/nginx.example.conf. The image is configured for a /webbridge deployment. In local development, the original FastAPI/Vite workflow can be used without the prefix; set WEBBRIDGE_ALLOW_LOCAL_WS=true for loopback only.
+
+## Browser setup
+
+1. Open the dashboard and sign in with the fixed administrator password. The 30-day HttpOnly session cookie persists across reloads.
+2. Download the extension ZIP from the dashboard. Extract it, enable Developer mode on chrome://extensions, then Load unpacked. This is not a signed Chrome Web Store package.
+3. Create a Browser client. Copy its connection URL and one-time connection key; the key remains valid until explicit rotation/revocation. The popup retains address and key, including unsent edits.
+4. Create a Web model, select the connected client and website, and log in manually in the opened tab. In the popup, grant access only to that website. Capture the input, send button and a repeated assistant-response element; optional stop/completion/new-chat elements are supported.
+5. Record site-specific actions (model selector, thinking settings, etc.) using the recorder. Replay and validate the model with the two test prompts. Only validated models are listed for API callers.
+6. Generate a scoped API key under API keys. Use the displayed base URL plus /chat/completions.
+
+```sh
+curl -N https://YOUR_HOST/webbridge/v1/chat/completions \
+  -H 'Authorization: Bearer wb_api_REPLACE_ME' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"my-model","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+OpenAI-compatible text responses and SSE are supported. Multiple text messages are serialized into a transcript by default; set webbridge.history_mode to append to send only the final user turn to an existing website conversation. Set webbridge.new_chat to true if a new-chat action has been configured. Named recorded workflows can be supplied under webbridge.actions as action-to-value pairs. Do not assume true OpenAI feature parity: multimodal inputs, tool calling, token usage, arbitrary website support and exact system-role semantics are not implemented. Websites can reject synthetic interactions or change markup.
+
+## Security and operation
+
+- Client/API keys are separate server-generated secrets stored as digests, with revocation. Administrator password persists in the protected environment file.
+- Public WebSockets require WSS and an allowed extension ID. Each website permission is explicitly granted in Chrome.
+- Only allowlisted browser commands and saved locator operations are executed; no arbitrary remote JavaScript. No password values are recorded. API keys are scoped to one or all models and rate limited.
+- The extension maintains distinct managed tabs and serialized requests per model. Chrome tabs share cookies within the same Chrome profile. Use separate Chrome profiles/extensions for isolated accounts. After browser restart, reopen and revalidate the model.
+- Selector fallbacks and manual recapture provide repair; no automatic AI repair. Streaming completion can be configured by stop/completion element or a text-stability heuristic. OpenAI SSE cannot retract emitted text; corrections result in an explicit stream error.
+- This is a working beta, not production certification. SQLite is the deployed default, PostgreSQL is supported by SQLAlchemy/migrations but this release's full integration suite was exercised on SQLite. Single backend process only; Redis/distributed coordination, durable idempotency, multi-user RBAC, configurable analytics/log retention, full workflow version history, and comprehensive website compatibility remain future work.
 
 ## Tests
 
-From backend/: `pytest`. From dashboard/: `npm install && npm run build`. Browser integration requires a real Chrome session and manual verification.
-
-## Security / deployment limits
-
-This is a local-development foundation, not production-ready. Use HTTPS/WSS, an exact WEBBRIDGE_EXTENSION_ORIGINS allowlist (comma-separated chrome-extension:// IDs), strong admin credentials, and a trusted TLS terminator configured to pass verified scheme information. Disable local WS on public deployments. Serve dashboard build and API behind the same HTTPS origin. Run a single backend worker: connection registry is in memory. Configure rate limits at the gateway before external exposure. Admin token is held in dashboard memory only; full user sessions, RBAC, Redis coordination, audit retention, and rate limiting remain pending. The extension stores its client key in trusted-context Chrome local storage, not a hardware vault.
-
-## Phase status
-
-Implemented foundation: database migration, client key create/rotate/revoke, authenticated WebSocket, heartbeats, reconnect logic, browser extension popup, basic dashboard with manual refresh, and backend tests. Tests are included; do not assume they passed until CI or local execution confirms.
-
-Not yet implemented: browser tab commands, profiles, model builder, action recording/execution, validation, OpenAI-compatible API, SSE, debug center, smart repair, import/export, advanced metrics, permission scopes, and distributed scheduling. See docs/protocol.md for the current wire protocol.
+`cd backend && pip install -e '.[test]' && alembic upgrade head && pytest`. Dashboard: `cd dashboard && npm install && npm run build`. Extension: run node --check on worker.js, popup.js, agent.js. A real Chromium fixture was exercised for login, popup persistence, WSS, tab creation, visual capture, two-prompt validation, workflow recording/replay, functional health, scoped API, SSE, export and revocation. The fixture used a pregranted localhost origin; website permission prompt and third-party production sites require manual verification.

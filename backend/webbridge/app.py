@@ -37,9 +37,9 @@ def create_app(settings: Settings | None = None):
 
     app = FastAPI(title="WebBridge", version="0.1.0", lifespan=lifespan)
 
-    async def admin(authorization: str = Header(default="")):
-        if not matches(authorization, "Bearer " + settings.admin_token):
-            raise HTTPException(401, "Invalid administrator credentials", headers={"WWW-Authenticate": "Bearer"})
+    from .auth import AdminAuth
+    auth = AdminAuth(app, settings)
+    admin = auth.require
 
     def view(client):
         live = registry.items.get(client.id)
@@ -102,6 +102,9 @@ def create_app(settings: Settings | None = None):
             await registry.close(client_id)
             return view(client)
 
+    from .automation import Bridge
+    bridge = Bridge(app, sessions, registry, admin)
+
     @app.websocket("/ws/browser")
     async def browser_socket(ws: WebSocket):
         local = settings.allow_local_ws and ws.client and ws.client.host in {"127.0.0.1", "::1"}
@@ -133,7 +136,11 @@ def create_app(settings: Settings | None = None):
                 await ws.send_json({"type": "auth_ok", "client_id": client_id, "client_name": client.name, "heartbeat_interval": 15})
             log.info("browser_connected client_id=%s", client_id)
             while True:
-                msg = Heartbeat.model_validate(await asyncio.wait_for(ws.receive_json(), 45))
+                raw = await asyncio.wait_for(ws.receive_json(), 45)
+                if isinstance(raw,dict) and raw.get("type") in {"rpc_result","rpc_delta","rpc_error"}:
+                    bridge.receive(client_id, connection, raw)
+                    continue
+                msg = Heartbeat.model_validate(raw)
                 connection.last_heartbeat = utcnow()
                 connection.tab_count = msg.tab_count
                 await ws.send_json({"type": "heartbeat_ack"})
@@ -149,4 +156,14 @@ def create_app(settings: Settings | None = None):
                 registry.forget(client_id, connection)
                 log.info("browser_disconnected client_id=%s", client_id)
 
+    from pathlib import Path
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.responses import FileResponse
+    import os
+    static_root = Path(os.environ.get("WEBBRIDGE_STATIC_ROOT", "/app/static"))
+    if static_root.is_dir():
+        @app.get("/downloads/webbridge-extension.zip", include_in_schema=False)
+        async def download_extension():
+            return FileResponse(static_root / "downloads/webbridge-extension.zip", media_type="application/zip", filename="webbridge-extension.zip")
+        app.mount("/", StaticFiles(directory=static_root, html=True), name="dashboard")
     return app

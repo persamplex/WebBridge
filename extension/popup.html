@@ -1,7 +1,14 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><title>WebBridge</title><link rel="stylesheet" href="popup.css"></head><body>
-<h1>WebBridge</h1><p id="status" role="status">Offline</p>
-<label>Server address<input id="address" placeholder="https://bridge.example.com"></label>
-<label>Connection key<input id="key" type="password" autocomplete="off"></label>
-<div class="buttons"><button id="connect">Connect</button><button id="disconnect">Disconnect</button></div>
-<p id="client"></p><p id="tabs"></p><p id="error" role="alert"></p>
-<script src="popup.js"></script></body></html>
+<header><div class="brand"><img src="icons/icon48.png" alt=""><div><h1>WebBridge</h1><span>Browser agent · v0.3</span></div></div><div class="badge" id="status"><i></i><span>Offline</span></div></header>
+<div class="intro"><span class="overline">WORKSPACE CONNECTION</span><h2>Your browser, connected.</h2><p>Bridge websites to your API securely.</p></div>
+<div class="card">
+<label for="address">Server address</label><input id="address" placeholder="https://your-webbridge-server/" spellcheck="false">
+<label for="key">Connection key</label><div class="secret"><input id="key" type="password" autocomplete="off" placeholder="wb_client_..."><button id="show" type="button" title="Show or hide key">Show</button></div>
+<button id="connect" class="primary">Connect to WebBridge <span>↗</span></button>
+<button id="disconnect" class="secondary">Disconnect</button>
+<p id="error" role="alert"></p>
+</div>
+<div class="stats"><div><span>CLIENT</span><strong id="client">Not connected</strong></div><div><span>OPEN TABS</span><strong id="tabs">0</strong></div></div>
+<section class="site"><div><h3>Website access</h3><p id="site">Open a model website to grant access.</p></div><button id="allow" class="secondary">Allow this website</button></section>
+<footer><a id="panel" href="https://your-webbridge-server/" target="_blank" rel="noopener">Open dashboard ↗</a><span>Secure local storage</span></footer>
+<script src="defaults.js"></script><script src="popup.js"></script></body></html>
