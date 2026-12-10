@@ -30,6 +30,7 @@
  .studio-menu{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:12px 0}.studio-menu .btn{white-space:normal;min-height:36px;font-size:10px}.studio-menu .active{border-color:#65e4c6;background:#21443f;color:#95f2d9}.rule-panel{padding:12px;border:1px solid #30445a;border-radius:11px;background:#142236;margin:9px 0}.rule-panel h3{margin-bottom:6px}.rule-panel input:not([type=checkbox]),.rule-panel select{width:100%;margin:5px 0}.rule-heading{display:flex;align-items:center;gap:6px;min-width:0}.rule-heading>input,.rule-heading>select,.rule-heading>b,.rule-heading>span:not(.rule-number){flex:1;min-width:0}.rule-number{display:grid;place-items:center;flex-shrink:0;width:24px;height:24px;background:#213a49;border-radius:6px;color:#8ee4d0}.rule-group{border:1px solid #426075;border-radius:9px;padding:8px;margin:9px 0}.rule-condition{border-inline-start:2px solid #597d90;border-radius:5px;background:#0f1b2b;padding:7px;margin:7px 0}.rule-toggle{display:flex!important;align-items:center;gap:7px;margin:7px 0;font-size:11px}.rule-toggle input{width:15px;height:15px;accent-color:#65e4c6;flex-shrink:0}.danger-link{color:#f8a6ad;border-color:#704852}.mapping-delete{display:flex;justify-content:flex-end;margin-top:8px}.rule-order{font-size:11px;color:#a9c2d4;margin:8px 0}.permission-state{margin:10px 0;color:#83dfc8}.rule-panel .row{flex-wrap:wrap}
  .studio-menu{grid-template-columns:repeat(2,minmax(0,1fr));position:sticky;top:0;z-index:2;background:#111e2e;padding:5px 0}.account-card{border:1px solid #344d60;padding:11px;margin:8px 0;border-radius:10px;background:#0f1b2b}.account-card.current{border-color:#65e4c6}.account-heading{display:flex;align-items:center;gap:10px}.account-avatar{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:#20443e;color:#92ead5;font-weight:700;flex-shrink:0}.account-name{min-width:0;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}.account-name small{font-size:10px;color:#a6b9ca}.account-buttons{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.account-new{padding-top:10px;margin-top:12px;border-top:1px solid #344d60}.rule-card .rule-heading>b{overflow-wrap:anywhere}.rule-state{font-size:10px;color:#9eb8ca;flex:0!important;white-space:nowrap}.rule-summary{background:#0d1928;border-radius:8px;padding:8px;margin-top:8px}.summary-line{display:flex;gap:8px;align-items:flex-start;font-size:11px;margin:4px 0}.summary-label{font-size:10px;color:#88daca;font-weight:700;min-width:32px;direction:ltr}.summary-text{min-width:0;overflow-wrap:anywhere;line-height:1.6}.rule-edit{border-top:1px solid #344d60;margin-top:12px;padding-top:8px}.rule-section-title{display:block;color:#a7e4d7;font-weight:650;margin-top:14px}.rule-panel .rule-heading input{margin:0}.rule-panel .rule-group{background:#102031}.rule-panel .rule-condition{background:#0d1928}
  .detection-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0}.detection-row select{flex:1;min-width:100px;height:29px;font-size:11px}.detection-row .btn{font-size:10px}
+ .fold{border:1px solid #344d60;border-radius:10px;margin:9px 0;padding:0 10px;background:#142236}.fold>summary{cursor:pointer;padding:11px 0;font-weight:650;font-size:12px;color:#d4e4f1}.fold[open]>summary{color:#8cebd3}.fold .phase-card,.fold .section{margin-top:0}.element .fold{margin:6px 0;padding:0 8px;background:transparent}.element .fold>summary{padding:7px 0;font-size:11px}.step-guide{margin:7px 0;color:#8cebd3;font-weight:650}.btn:focus-visible,summary:focus-visible,button:focus-visible{outline:2px solid #65e4c6;outline-offset:2px}.studio-menu .btn{min-height:40px;font-size:11px}.element-head{gap:8px}.btn{min-height:32px}.row{flex-wrap:wrap}
  @keyframes appear{from{opacity:0;transform:translateY(7px) scale(.99)}to{opacity:1;transform:translateY(0) scale(1)}}@keyframes pulse{50%{opacity:.5}}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
  `;
  root.append(style);
@@ -39,6 +40,8 @@
  const $=id=>document.getElementById(id);
  $("language").textContent=WB_I18N.lang==="fa"?"EN":"فا";$("language").onclick=async()=>{if(busy)return;await toggle();location.reload()};
  const roles=[["input",t("Message input"),true],["send",t("Send button"),true],["response",t("Assistant response"),true],["reasoning",t("Visible reasoning"),false],["stop",t("Stop generation"),false],["completion",t("Completion indicator"),false],["new_chat",t("New chat"),false],["private_chat",t("Private chat"),false],["private_indicator",t("Private mode indicator"),false]];
+ const expandedSections=new Set();
+ function fold(title,key,content){const d=el("details","fold");d.open=expandedSections.has(key);d.append(el("summary","",t(title)),content);d.addEventListener("toggle",()=>{if(d.open)expandedSections.add(key);else expandedSections.delete(key)});return d}
  let activeMenu="mapping",ruleDraft=null,recoveryAllowed=false,accountState=null,accountName="",editingRule=null;
  let model=null,models=[],busy=false,results={},openGroups=new Set(),draftName="",actionName="",actionValue="",importFile=null;
  let lastPhasePoll=0,lastModelPoll=0,currentURL=pageURL.href,capturePhase="auto",polling=false,sessionDraft=null,validationRequest=false,livePhase=null;
@@ -216,23 +219,46 @@
   if(!model){
     const intro=el("div","intro-card");intro.append(el("span","eyebrow",t("CURRENT WEBSITE")),heading(t("Create or edit a model"),t("Capture and validate without leaving this page.")),el("div","site-chip","● "+pageURL.hostname));view.append(intro,btn(t("Website accounts"),async()=>{try{await refreshAccounts();activeMenu="accounts";render()}catch(e){note(e.message,true)}},"btn wide"));
     if(activeMenu==="accounts"){renderAccounts(view);view.append(btn(t("Back to model setup"),()=>{activeMenu="mapping";render()}));return}
+    if(models.length===1){const existing=models[0];view.append(btn(existing.name,()=>run(t("Attaching model…"),async()=>{await setModel(await send("bind",{name:existing.name,provider_mode:true}))}),"btn primary wide"));return}
     if(models.length){const label=el("label","",t("Existing models"));const select=el("select");select.append(new Option(t("Select model"),""));models.forEach(m=>select.append(new Option(m.name+" · "+t(m.status),m.name)));view.append(label,select,btn(t("Attach selected model to this tab"),()=>run(t("Attaching model…"),async()=>{if(!select.value)throw Error(t("Choose a model"));await setModel(await send("bind",{name:select.value}));note(t("Model attached to this tab"))}),"btn wide"))}
-    const label=el("label","",t("New model ID")),input=el("input");input.placeholder="my-web-model";input.value=draftName;input.maxLength=80;input.setAttribute("aria-label",t("New model ID"));input.autocomplete="off";input.spellcheck=false;input.addEventListener("input",()=>draftName=input.value);input.disabled=busy;view.append(label,input,btn(t("Create model from this website"),()=>run(t("Creating model…"),async()=>{if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(draftName.trim()))throw Error(t("Enter a valid model ID (letters, numbers, . _ -)"));await setModel(await send("create",{name:draftName.trim()}));draftName="";note(t("Model created. Capture the three required elements."))}),"btn primary wide"));input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!busy){e.preventDefault();view.querySelector(".primary")?.click()}});
+    if(models.length)return;
+    const label=el("label","",t("New model ID")),input=el("input");input.placeholder="my-web-model";input.value=draftName;input.maxLength=80;input.setAttribute("aria-label",t("New model ID"));input.autocomplete="off";input.spellcheck=false;input.addEventListener("input",()=>draftName=input.value);input.disabled=busy;view.append(label,input,btn(t("Create model from this website"),()=>run(t("Creating model…"),async()=>{if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(draftName.trim()))throw Error(t("Enter a valid model ID (letters, numbers, . _ -)"));await setModel(await send("create",{name:draftName.trim(),provider_mode:true}));draftName="";note(t("Model created. Capture the three required elements."))}),"btn primary wide"));input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!busy){e.preventDefault();view.querySelector(".primary")?.click()}});
     const imp=el("div","section");imp.append(el("h3","",t("Import saved model")));const file=el("input","file");file.type="file";file.id="model-file";file.accept=".webmodel,.json";file.addEventListener("change",async()=>{try{if(!file.files[0])return;importFile=JSON.parse(await file.files[0].text());draftName=importFile.name||"";note(t("Import loaded. Confirm the model ID."));render()}catch{note(t("Invalid file"),true)}});const tile=el("div","import-tile");const filename=el("span","filename",importFile?t("Model file loaded"):t("No file selected"));tile.append(btn(t("Choose file"),()=>file.click()),filename);imp.append(file,tile,btn(importFile?t("Import ")+(draftName||"model"):t("Import into current website"),()=>run(t("Importing model…"),async()=>{if(!importFile)throw Error(t("Choose a .webmodel file"));if(new URL(importFile.url).origin!==pageURL.origin)throw Error(t("Open the original model website before importing"));await setModel(await send("import",{...importFile,name:draftName||importFile.name}));importFile=null}),"btn wide"));view.append(imp);
     return;
   }
-  const header=el("div","modelhead");const info=el("div");info.append(el("span","eyebrow",t("MODEL / ")+model.name),el("h2","",t(activeMenu==="accounts"?"Website accounts":activeMenu==="rules"?"Fallback rules":activeMenu==="settings"?"Studio settings":"Element mapping")));header.append(info,el("span","pill "+model.status,WB_I18N.lang==="fa"?t(model.status):model.status.toUpperCase()));view.append(header,el("p","site",pageURL.hostname+" · v"+model.version));
+  const header=el("div","modelhead");const info=el("div");info.append(el("span","eyebrow",t("MODEL / ")+model.name),el("h2","",t(activeMenu==="models"?"Website models":activeMenu==="accounts"?"Website accounts":activeMenu==="rules"?"Fallback rules":activeMenu==="settings"?"Studio settings":"Element mapping")));header.append(info,el("span","pill "+model.status,WB_I18N.lang==="fa"?t(model.status):model.status.toUpperCase()));view.append(header,el("p","site",pageURL.hostname+" · v"+model.version));
   const menu=el("div","studio-menu");
-  for(const [id,label] of [["mapping","Element mapping"],["accounts","Website accounts"],["rules","Fallback rules"],["settings","Studio settings"]]){
-    const b=btn(t(label),async()=>{activeMenu=id;try{if(id==="settings")recoveryAllowed=(await send("recovery_permission")).allowed;if(id==="accounts")await refreshAccounts()}catch(e){note(e.message,true)}render()},"btn "+(activeMenu===id?"active":""));menu.append(b)
+  for(const [id,label] of [["mapping","Element mapping"],["models","Website models"],["accounts","Website accounts"],["rules","Fallback rules"],["settings","Studio settings"]]){
+    const b=btn(t(label),async()=>{activeMenu=id;try{if(id==="settings")recoveryAllowed=(await send("recovery_permission")).allowed;if(id==="accounts")await refreshAccounts()}catch(e){note(e.message,true)}render()},"btn "+(activeMenu===id?"active":""));b.setAttribute("aria-pressed",String(activeMenu===id));menu.append(b)
   }
   view.append(menu);
+  if(activeMenu==="models"){
+    view.append(heading(t("Website models"),t("Record the clicks needed to select a model, then test the recording.")));
+    const input=el("input");input.placeholder="gpt-6";input.setAttribute("aria-label",t("Website model ID"));
+    view.append(input,btn(t("Record model activation"),()=>run(t("Recording action…"),async()=>{
+      const id=input.value.trim();if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(id))throw Error(t("Invalid website model ID"));
+      if(model.variants?.[id]&&!confirm(t("Replace existing model activation?")))return;
+      const steps=await tools.record(true);model=await send("variant_save",{name:model.name,version:model.version,variant:id,steps});
+    }),"btn primary wide"));
+    view.append(btn(t("Use website default model"),()=>run(t("Saving settings…"),async()=>{
+      const id=input.value.trim();if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(id))throw Error(t("Invalid website model ID"));
+      if(model.variants?.[id]&&!confirm(t("Replace existing model activation?")))return;
+      model=await send("variant_save",{name:model.name,version:model.version,variant:id,activation_mode:"default",steps:[]});
+      note(t("Default model saved. Validate before API use."));
+    }),"btn wide"),el("p","sub",t("Use only if the website has a fixed or default model. No model selection is performed.")));
+    for(const [id,v] of Object.entries(model.variants||{})){
+      const card=el("div","element");card.append(el("strong","",model.name+"/"+id),el("p","sub",t(v.status==="ready"&&v.validated_version===model.version?"ready":v.status==="error"?"error":"draft")+(v.activation_mode==="default"?" · "+t("Website default"):"")));
+      if(v.steps?.length)card.append(btn(t("Test recording"),()=>run(t("Replaying action…"),async()=>{await tools.workflow({steps:v.steps,value:"",reasoning_preset:true});note(t("Recording replay completed. Check the selected model on the website."))})));
+      card.append(btn(t("Validate model"),()=>{if(confirm(t("Send a validation message to this website?")))void run(t("Validating…"),async()=>{model=await send("variant_validate",{name:model.name,version:model.version,variant:id})})}),btn(t("Remove"),()=>{if(confirm(t("Remove")+" "+id+"?"))void run(t("Saving settings…"),async()=>{model=await send("variant_delete",{name:model.name,version:model.version,variant:id})})}));
+      view.append(card)
+    }return
+  }
   if(activeMenu==="accounts"){renderAccounts(view);return}
   if(activeMenu==="rules"){renderRules(view);return}
   if(activeMenu==="settings"){renderRecoverySettings(view);return}
   const settings=sessionDraft||config();
   const phase=el("div","phase-card");phase.append(el("h3","",t("Page & conversation setup")),el("p","",t("WebBridge detects the current page automatically. You can override the scope if needed.")));
-  const phaseRow=el("div","phase-row"),phaseSelect=el("select");for(const [v,optionLabel] of [["auto",t("Automatic (recommended)")],["any",t("Any page")],["home",t("Home")],["chat",t("In chat")]])phaseSelect.append(new Option(optionLabel,v));phaseSelect.value=capturePhase;phaseSelect.disabled=busy;phaseSelect.onchange=()=>capturePhase=phaseSelect.value;phaseRow.append(el("span","sub",t("Capture scope")),phaseSelect);phase.append(phaseRow,el("p","phase-summary",t("Current page")+": "+phaseText(currentPhase())));
+  const phaseRow=el("div","phase-row"),phaseSelect=el("select");for(const [v,optionLabel] of [["auto",t("Automatic (recommended)")],["any",t("Any page")],["home",t("Home")],["chat",t("In chat")]])phaseSelect.append(new Option(optionLabel,v));phaseSelect.value=capturePhase;phaseSelect.disabled=busy;phaseSelect.onchange=()=>capturePhase=phaseSelect.value;phaseRow.append(el("span","sub",t("Capture scope")),phaseSelect);const phaseSummary=el("p","phase-summary",t("Current page")+": "+phaseText(currentPhase()));
   const h=el("input");h.value=settings.home_url;h.placeholder="https://website.example/";h.disabled=busy;h.addEventListener("input",()=>{sessionDraft={...settings,home_url:h.value,strategy:strategy.value,fresh_each_request:fresh.checked,quiet_seconds:Number(quiet.value),strict_completion:strict.checked}});
   phase.append(el("label","",t("Home URL (new empty conversation)")),h);
   const strategy=el("select");for(const [v,optionLabel] of [["current",t("Keep current conversation")],["home",t("Open Home URL")],["button",t("Click New chat / recorded action")],["private",t("Private chat / recorded action")]])strategy.append(new Option(optionLabel,v));strategy.value=settings.strategy;strategy.disabled=busy;phase.append(el("label","",t("Fresh chat strategy")),strategy);
@@ -241,11 +267,12 @@
   const strictRow=el("div","session-check"),strict=el("input");strict.type="checkbox";strict.checked=!!settings.strict_completion;strict.disabled=busy;strictRow.append(strict,el("label","",t("Require Stop / Completion signal")));phase.append(strictRow,el("p","sub",t("Enable for sites with long pauses, after mapping the generation controls.")));
   const change=()=>sessionDraft={home_url:h.value,strategy:strategy.value,fresh_each_request:fresh.checked,quiet_seconds:Number(quiet.value),strict_completion:strict.checked};strategy.onchange=change;fresh.onchange=change;quiet.oninput=change;strict.onchange=change;
   phase.append(btn(t("Save conversation settings"),()=>run(t("Saving settings…"),async()=>{change();model=await send("session",{name:model.name,version:model.version,session:sessionDraft});sessionDraft=null;livePhase=null;note(t("Conversation settings saved"))} ),"btn wide"));
-  phase.append(el("p","",t("Private uses the site's own control. Capture a Private mode indicator to verify it. This does not change browser privacy settings.")));view.append(phase);
+  phase.append(el("p","",t("Private uses the site's own control. Capture a Private mode indicator to verify it. This does not change browser privacy settings.")));
   const required=roles.filter(r=>r[2]&&model.elements[r[0]]).length;
-  const pr=el("div","progress"),bar=el("span");bar.style.width=(required/3*100)+"%";pr.append(bar);view.append(pr,el("p","",formatNum(required)+t(" of 3 required elements captured · Select a row to inspect hints.")));
+  const pr=el("div","progress"),bar=el("span");bar.style.width=(required/3*100)+"%";pr.append(bar);view.append(el("h3","",t("Required elements")),phaseRow,phaseSummary,pr,el("p","",formatNum(required)+t(" of 3 required elements captured · Select a row to inspect hints.")),el("p","step-guide",t(required===3?"Ready to validate":"Capture the three required elements first.")));
   const quick=el("div","row");quick.style.marginTop="8px";
   quick.append(btn(t("Test all"),async()=>{if(busy)return;let count=0;for(const [r] of roles){if(!model.elements[r])continue;try{const x=await tools.testLocator(model.elements[r],null,false);results[r]={ok:true,...x};if(!x.scopeMismatch)count++}catch(e){results[r]={ok:false,error:e.message}}}note(t("Matching elements in current scope")+": "+formatNum(count));render()}),btn(t("Reload"),()=>run(t("Refreshing model…"),refresh)),btn(t("Change model"),()=>{model=null;ruleDraft=null;activeMenu="mapping";results={};render()}));view.append(quick);
+  const optional=el("div","optional-elements");
   for(const [role,label,required] of roles){
     const loc=model.elements[role],res=results[role];const card=el("div","element"+(res?.ok===false?" fail":res?.scopeMismatch?" scope-warning":res?.ok?" good":loc?" mapped":""));
     const row=el("div","element-head"),title=el("div");const titleText=el("div","element-title");titleText.append(el("span","dot"),document.createTextNode(label));title.append(titleText,el("div","sub",loc?formatNum(1+(loc.hints?.length||0))+t(" saved locators · ")+[...new Set([loc,...(loc.hints||[])].map(g=>t(g.phase||"any")))].join(" / ")+(res?.scopeMismatch?t(" · Scope mismatch"):res?.ok?t(" · Tested"):res?.ok===false?t(" · Failed"):t(" · Saved")):required?t("Required"):t("Optional")));row.append(title,btn(loc?t("Recapture"):t("Capture"),()=>pick(role),loc?"btn":"btn primary"));card.append(row);
@@ -260,7 +287,7 @@
         }));
         mode.setAttribute("aria-label",t("Detection sensitivity"));options.append(mode);
       }
-      card.append(options);
+      card.append(fold("Element options","options-"+role,options));
       if(actionRole&&loc&&(loc.detection||"strict")!=="strict"){
         card.append(el("p","sub",loc.signature?t("Uses saved control identity and surrounding structure. Ambiguous matches are rejected."):t("Recapture once to save an adaptive signature. Stable attributes can already match across tag changes.")));
       }
@@ -283,14 +310,14 @@
 
      }
     }
-    view.append(card)
+    (required?view:optional).append(card)
   }
   const workflow=el("div","section");
-  workflow.append(el("h3","",t("Reasoning presets")),el("p","",t("Start with the website menu closed. Record opening it, choosing a level, then verifying the selected indicator. Sliders and native select controls verify their recorded value automatically.")));
+  workflow.append(el("h3","",t("Reasoning presets")),el("p","",t("Start with the menu closed. Record your clicks, press Finish, then use Test preset to replay them.")));
   const presets=el("div","preset-grid");
   for(const level of ["low","medium","high","xhigh"]){
-    const name="reasoning_"+level,steps=model.workflows?.[name],verified=steps?.length&&["range","choose","verify"].includes(steps.at(-1).operation);
-    const box=el("div","preset-card");box.append(el("strong","",t("Effort "+level)),el("span","sub",verified?t("Verification configured"):t("Not configured")));
+    const name="reasoning_"+level,steps=model.workflows?.[name],verified=!!steps?.length;
+    const box=el("div","preset-card");box.append(el("strong","",t("Effort "+level)),el("span","sub",verified?t("Recorded"):t("Not configured")));
     box.append(btn(steps?t("Record again"):t("Record preset"),()=>run(t("Recording action…"),async()=>{
       const recorded=await tools.record(true);
       model=await send("workflow",{name:model.name,version:model.version,action:name,steps:recorded});note(t("Preset saved. Test it before validation."));
@@ -300,7 +327,7 @@
       model=await send("workflow",{name:model.name,version:model.version,action:name,steps:recorded});note(t("Preset saved. Test it before validation."));
     })));
     if(steps)box.append(btn(t("Test preset"),()=>run(t("Replaying action…"),async()=>{
-      await tools.workflow({steps,value:"",reasoning_preset:true});note(t("Preset replay and verification succeeded"));
+      await tools.workflow({steps,value:"",reasoning_preset:true});note(t("Preset replay completed. Check the selected mode on the website."));
     })));
     presets.append(box);
   }
@@ -315,10 +342,10 @@
     const steps=await tools.record(actionName.startsWith("reasoning_"),true);model=await send("workflow",{name:model.name,version:model.version,action:actionName,steps});note(t("Recorded ")+steps.length+t(" steps"));
   })));workflow.append(actionRow);
   const val=el("input");val.placeholder=t("Optional replay input");val.value=actionValue;val.addEventListener("input",()=>actionValue=val.value);val.disabled=busy;workflow.append(val);
-  for(const [name,steps] of Object.entries(model.workflows||{})){const r=el("div","actionrow");r.append(el("span","",name+" · "+steps.length+t(" steps")),btn(t("Run"),()=>run(t("Replaying action…"),async()=>{await tools.workflow({steps,value:actionValue,reasoning_preset:name.startsWith("reasoning_")});note(t("Action completed"))})));workflow.append(r)}view.append(workflow);
+  for(const [name,steps] of Object.entries(model.workflows||{})){const r=el("div","actionrow");r.append(el("span","",name+" · "+steps.length+t(" steps")),btn(t("Run"),()=>run(t("Replaying action…"),async()=>{await tools.workflow({steps,value:actionValue,reasoning_preset:name.startsWith("reasoning_")});note(t("Action completed"))})));workflow.append(r)}
   const validation=el("div","section");validation.append(el("h3","",t("Validate & activate")),el("p","",t("Runs two real website messages and checks streamed output. Use a disposable conversation.")));
   const validate=btn(t("Run validation"),()=>{if(!confirm(t("Send two validation messages to this website?")))return;void run("Validating PING / PONG…",async()=>{validationRequest=true;try{model=await send("validate",{name:model.name,version:model.version})}finally{validationRequest=false}note(model.status==="ready"?t("Model ready for API calls"):t("Validation failed. Review results."),model.status!=="ready")})},"btn primary wide");validate.disabled=busy||required!==3;validation.append(validate);
-  for(const v of model.validation||[]){validation.append(el("div","valid "+(v.passed?"ok":"fail"),(v.passed?"✓ ":"× ")+v.expected+" · "+(v.error?error(v.error):(v.actual||t("No response")))+(Number.isFinite(v.duration_ms)?" · "+(v.duration_ms/1000).toLocaleString(WB_I18N.lang==="fa"?"fa-IR":"en-US",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+(WB_I18N.lang==="fa"?t("seconds short"):"s"):"")))}view.append(validation);
+  for(const v of model.validation||[]){validation.append(el("div","valid "+(v.passed?"ok":"fail"),(v.passed?"✓ ":"× ")+v.expected+" · "+(v.error?error(v.error):(v.actual||t("No response")))+(Number.isFinite(v.duration_ms)?" · "+(v.duration_ms/1000).toLocaleString(WB_I18N.lang==="fa"?"fa-IR":"en-US",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+(WB_I18N.lang==="fa"?t("seconds short"):"s"):"")))}view.append(validation,fold("Optional elements","optional",optional),fold("Advanced conversation settings","conversation",phase),fold("Advanced actions","actions",workflow));
  }
  $("close").onclick=()=>{frameSend("close").catch(e=>note(e.message,true))};
  $("min").onclick=()=>{panel.classList.toggle("collapsed");$("min").textContent=panel.classList.contains("collapsed")?"+":"−"};

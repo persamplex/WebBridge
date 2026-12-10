@@ -189,3 +189,29 @@ For rich editors, native insertText now uses bounded batches and verifies the co
 The entire API prompt is inserted once. For an exposed Tiptap/ProseMirror editor instance, the browser worker applies one native document transaction to the exact mapped composer during the authorized chat job. Otherwise it uses one native insertText operation, or the native value setter for a text field. There is no chunked insertion or paste fallback. The full logical-text SHA-256 digest (normalized line endings and nonbreaking-space representation) is compared before sending; exact equality is used where WebCrypto is unavailable. A failed insertion remains a pre-send error.
 
 The popup's Check for update button compares the installed version with the server-distributed ZIP version. Packaged extensions can use Chrome's native update mechanism. Unpacked installations must replace files in the original extension folder, then use the popup Reload button; removing the installed extension is unnecessary. The updater does not execute remotely hosted code or overwrite local files.
+
+### Graceful maintenance restart
+
+For a running WebBridge container, use `sudo webbridge-graceful-restart` (or
+`scripts/graceful-restart <container>`) instead of raw `docker restart`.
+The authenticated maintenance gate rejects new mutating HTTP/API requests with
+503 / `server_draining` and Retry-After, while existing requests, SSE streams,
+browser RPC and Studio tasks finish. Browser WebSockets remain connected until
+the drain is complete. A timeout (default 300 seconds, configurable through
+WEBBRIDGE_DRAIN_TIMEOUT) cancels the restart and resumes admission.
+Admin-only endpoints: GET /api/maintenance/status, POST /api/maintenance/drain,
+POST /api/maintenance/resume. The gate is process-local and resets on startup.
+Raw Docker restarts, forced termination, crashes and power loss bypass this
+procedure; it is not transparent failover or multi-worker coordination.
+
+### Idle Page lifecycle
+
+Idle Page (Settings → Browser execution) maintains at most one extension-owned spare per eligible website origin in each connected browser. It prefers the most recent eligible normal model, otherwise selects a deterministic ready target. A matching profile, mapping revision and Home URL are required; private, account-clone and non-home sessions use their ordinary allocation path. The spare is verified empty once during preparation, then reserved once using a metadata-only exact configured or previously verified redirected Home URL and ownership check, without reloading or probing the DOM again. It is never recycled from a conversation. Invalid or discarded tabs fall back to a clean tab. The spare has a 30-minute maximum age and 60-second failed-preparation backoff. Disable, disconnect, maintenance, recovery and account changes retire owned spares; user-activated, pinned, audible, redirected and Studio tabs are not closed by spare cleanup. Local and session storage record ownership for worker recovery; conversation TTL is independent. A consumed spare becomes a conversation tab and is no longer counted as idle. Update the extension after deployment.
+
+The successful conversation binding and initial TTL lease trigger immediate background replenishment of the spare for that origin, without waiting for generation or heartbeat. Existing conversations retain their own TTL and are never recycled as idle pages.
+
+Focusing or inspecting the spare does not consume it or schedule a replacement. A matching active spare can still be allocated to a real conversation. Cleanup never closes a focused tab.
+
+Idle Page diagnostics are retained in Debug Center as idle.creating, idle.loading, idle.preparing, idle.ready, idle.allocated, idle.replacing, idle.waiting, idle.miss and idle.failed. Reasons are bounded enumerations; no prompts, URLs or account data are transmitted. Initial preparation allows up to 45 seconds; failed preparation uses a 60-second retry backoff.
+
+Eligible origins prepare independently. Same-origin redirects are accepted only after an empty-composer readiness probe, and the verified final URL is recorded. Repeated successful reasoning presets are skipped on the same document; navigation, another workflow or user focus invalidates the cache.

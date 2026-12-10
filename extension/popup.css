@@ -7,3 +7,15 @@
 .recovery-permission{margin-top:8px;font-size:11px;color:#a6b8ca}.recovery-permission summary{cursor:pointer}.recovery-permission p{line-height:1.55}.recovery-permission button{width:100%;margin-top:6px}
 
 .update-box{margin-top:8px}.update-box p{font-size:10px;line-height:1.55;color:#a6b8ca;margin:6px 0}.update-box a{font-size:11px;display:block;margin:4px 0}
+
+/* Task-first popup: connection and model setup before diagnostics. */
+body{width:360px;padding:16px;animation:none}
+header{gap:8px}.brand img{width:36px;height:36px}.brand h1{font-size:17px}.brand small{font-size:11px;max-width:118px}
+.badge{font-size:11px}.icon{width:32px;height:32px}.next-step{font-size:12px;line-height:1.55;color:#b8cbdc;margin:14px 0 10px}
+.site,.connection{padding:13px;border-radius:12px}.site strong{font-size:14px}.overline,.access{font-size:11px;letter-spacing:0}
+.primary,.secondary{min-height:37px;font-size:12px}.text{font-size:12px;padding:10px 0 2px}
+.connection label{font-size:12px}input{height:36px;font-size:12px}.secret button{top:6px}
+.maintenance{margin-top:12px;border-top:1px solid #293d51;padding-top:10px}.maintenance summary{font-size:12px;color:#a6b8ca;cursor:pointer;padding:5px 0}
+.wave.live i,.badge.connected i{animation:none}.icon:hover{transform:none}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid #65e4c6;outline-offset:3px}
+footer{font-size:11px;gap:8px;flex-wrap:wrap}

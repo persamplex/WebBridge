@@ -23,6 +23,9 @@ log = logging.getLogger("webbridge")
 class ClientCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
+class IdlePageSettings(BaseModel):
+    enabled: bool
+
 class ClientSettings(BaseModel):
     tab_ttl_seconds: int = Field(default=0,ge=0,le=86400)
 
@@ -49,6 +52,10 @@ def create_app(settings: Settings | None = None):
         await engine.dispose()
 
     app = FastAPI(title="WebBridge", version="0.1.0", lifespan=lifespan)
+    from .maintenance import Drain, DrainMiddleware
+    drain=Drain()
+    app.add_middleware(DrainMiddleware,gate=drain)
+
     # Derive the available extension version from the actual distributed ZIP.
     from pathlib import Path as ReleasePath
     import os as release_os, zipfile, json as release_json
@@ -64,7 +71,7 @@ def create_app(settings: Settings | None = None):
         if not request.url.path.startswith("/v1/"):
             return await http_exception_handler(request,exc)
         message=str(exc.detail)
-        code="invalid_model_response" if message.startswith("Structured response") else {401:"invalid_api_key",403:"access_denied",404:"model_not_found",429:"rate_limit_exceeded",422:"invalid_request",409:"browser_error",503:"browser_offline",504:"timeout"}.get(exc.status_code,"server_error")
+        code="model_not_validated" if "not ready. Open WebBridge Model Studio" in message else "invalid_model_response" if message.startswith("Structured response") else {401:"invalid_api_key",403:"access_denied",404:"model_not_found",429:"rate_limit_exceeded",422:"invalid_request",409:"browser_error",503:"browser_offline",504:"timeout"}.get(exc.status_code,"server_error")
         return JSONResponse(status_code=exc.status_code,headers=exc.headers,content={"error":{"message":message,"type":"invalid_request_error" if exc.status_code<500 else "server_error","param":None,"code":code},"detail":message})
 
     @app.exception_handler(RequestValidationError)
@@ -174,6 +181,53 @@ def create_app(settings: Settings | None = None):
     bridge = Bridge(app, sessions, registry, admin)
     from .studio import Studio
     studio=Studio(bridge)
+    import os, json
+    from pathlib import Path
+    from urllib.parse import urlsplit
+    idle_path=Path(os.environ.get("WEBBRIDGE_IDLE_CONFIG","/data/idle-page.json"))
+    def idle_enabled():
+        try:return json.loads(idle_path.read_text()).get("enabled") is True
+        except (OSError,ValueError,AttributeError):return False
+    async def idle_config(client_id):
+        enabled=idle_enabled() and not drain.draining
+        from .idle import idle_targets
+        targets=idle_targets(await bridge.models(),client_id) if enabled else []
+        return {"idle_page":enabled,"idle_targets":targets}
+    async def broadcast_idle():
+        for client_id,connection in list(registry.items.items()):
+            try:await connection.socket.send_json({"type":"idle_settings",**await idle_config(client_id)})
+            except (RuntimeError,OSError):pass
+    @app.get("/api/settings/idle-page",dependencies=[Depends(admin)])
+    async def get_idle_page():
+        return {"enabled":idle_enabled()}
+    @app.put("/api/settings/idle-page",dependencies=[Depends(admin)])
+    async def set_idle_page(payload:IdlePageSettings):
+        async with auth_lock:
+            tmp=idle_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"enabled":payload.enabled}))
+            os.replace(tmp,idle_path)
+        await broadcast_idle()
+        return {"enabled":payload.enabled}
+
+
+    @app.get("/api/maintenance/status",dependencies=[Depends(admin)])
+    async def maintenance_status():
+        return drain.status(bridge,studio)
+
+    @app.post("/api/maintenance/drain",dependencies=[Depends(admin)])
+    async def maintenance_drain():
+        drain.begin()
+        await broadcast_idle()
+        await bridge.event("maintenance.drain_started",detail="New operations paused; existing requests continue")
+        return drain.status(bridge,studio)
+
+    @app.post("/api/maintenance/resume",dependencies=[Depends(admin)])
+    async def maintenance_resume():
+        drain.cancel()
+        await broadcast_idle()
+        await bridge.event("maintenance.resumed",detail="New operations accepted")
+        return drain.status(bridge,studio)
+
 
     @app.websocket("/ws/browser")
     async def browser_socket(ws: WebSocket):
@@ -203,15 +257,19 @@ def create_app(settings: Settings | None = None):
                 await db.commit()
                 connection = Connection(ws, auth.browser_version, auth.extension_version)
                 registry.items[client_id] = connection
-                await ws.send_json({"type": "auth_ok", "client_id": client_id, "client_name": client.name, "heartbeat_interval": 15,"tab_ttl_seconds":client.tab_ttl_seconds,"extension_version":extension_version})
+                await ws.send_json({"type": "auth_ok", "client_id": client_id, "client_name": client.name, "heartbeat_interval": 15,"tab_ttl_seconds":client.tab_ttl_seconds,"extension_version":extension_version,**await idle_config(client_id)})
             log.info("browser_connected client_id=%s", client_id)
+            idle_event_times=[]
             while True:
                 raw = await asyncio.wait_for(ws.receive_json(), 45)
                 if isinstance(raw,dict) and raw.get("type") in {"rpc_result","rpc_delta","rpc_error","rpc_progress"}:
                     bridge.receive(client_id, connection, raw)
                     continue
                 if isinstance(raw,dict) and raw.get("type")=="studio_request":
-                    studio.schedule(client_id,connection,raw)
+                    if drain.draining and raw.get("operation") not in {"list","get","validate_finish","validate_abort"}:
+                        await ws.send_json({"type":"studio_result","id":raw.get("id"),"error":"WebBridge maintenance: new Studio operations paused. Retry shortly."})
+                    else:
+                        studio.schedule(client_id,connection,raw)
                     continue
                 if isinstance(raw,dict) and raw.get("type")=="ping":
                     nonce=raw.get("nonce")
@@ -221,13 +279,24 @@ def create_app(settings: Settings | None = None):
                 if isinstance(raw,dict) and raw.get("type")=="tab_expired":
                     await bridge.event("conversation.expired",detail="Idle managed tab closed by browser "+client_id[:8])
                     continue
+                if isinstance(raw,dict) and raw.get("type")=="idle_status":
+                    stage=raw.get("stage"); reason=raw.get("reason"); profile=raw.get("profile")
+                    stages={"creating","loading","preparing","ready","allocated","replacing","waiting","disabled","failed","miss"}
+                    reasons={"","restored","maintenance_error","permission_busy_or_backoff","no_eligible_target","loading","composer_not_ready","home_url_mismatch","tab_ineligible","agent_unavailable","create_or_storage_error","no_spare","preparing","ineligible_target","identity_or_age","input_missing","input_disabled","generation_active","existing_response","not_home","draft_present","private_active"}
+                    now_event=asyncio.get_running_loop().time()
+                    idle_event_times=[t for t in idle_event_times if now_event-t<60]
+                    if len(idle_event_times)<40 and isinstance(stage,str) and stage in stages and isinstance(reason,str) and reason in reasons:
+                        idle_event_times.append(now_event)
+                        model=next((m["name"] for m in await bridge.models() if m.get("client_id")==client_id and m.get("profile")==profile),None)
+                        await bridge.event("idle."+stage,model,detail=f"browser={client_id[:8]} · reason={reason or 'ok'}")
+                    continue
                 msg = Heartbeat.model_validate(raw)
                 connection.last_heartbeat = utcnow()
                 connection.tab_count = msg.tab_count
                 async with sessions() as db:
                     current=await db.get(BrowserClient,client_id)
                     ttl=current.tab_ttl_seconds if current else 0
-                await ws.send_json({"type": "heartbeat_ack","tab_ttl_seconds":ttl,"extension_version":extension_version})
+                await ws.send_json({"type": "heartbeat_ack","tab_ttl_seconds":ttl,"extension_version":extension_version,**await idle_config(client_id)})
         except WebSocketDisconnect:
             pass
         except (ValidationError, ValueError, asyncio.TimeoutError):
@@ -249,5 +318,11 @@ def create_app(settings: Settings | None = None):
         @app.get("/downloads/webbridge-extension.zip", include_in_schema=False)
         async def download_extension():
             return FileResponse(static_root / "downloads/webbridge-extension.zip", media_type="application/zip", filename="webbridge-extension.zip")
-        app.mount("/", StaticFiles(directory=static_root, html=True), name="dashboard")
+        class DashboardStatic(StaticFiles):
+            async def get_response(self,path,scope):
+                response=await super().get_response(path,scope)
+                if path in ("",".","index.html") or response.headers.get("content-type","").startswith("text/html"):
+                    response.headers["Cache-Control"]="no-store, max-age=0"
+                return response
+        app.mount("/", DashboardStatic(directory=static_root, html=True), name="dashboard")
     return app
