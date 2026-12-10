@@ -17,6 +17,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from sqlalchemy import text
 from .security import digest_key
+from .concurrency import ModelGate, ConversationScheduler
 
 class ModelInput(BaseModel):
     name: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
@@ -251,9 +252,14 @@ class Bridge:
         self.pending = {}
         self.conversation_history = {}
         self.conversation_prefixes = {}
-        self.locks = defaultdict(asyncio.Lock)
+        self.preparation_retries = {}
+        self.locks = defaultdict(ModelGate)
+        self.scheduler = ConversationScheduler(limit=2)
         self.events = deque(maxlen=1500)
         self.key_rate = defaultdict(deque)
+        from .smart_engine import Engine
+        self.smart=Engine(self)
+        self.smart.register(app,admin)
         self.register(app, admin)
 
     async def event(self, stage, model=None, request_id=None, detail=None):
@@ -319,6 +325,10 @@ class Bridge:
             phase=msg.get("phase")
             if isinstance(reasoning,str) and len(reasoning)<=100000 and phase in {"thinking","responding","generating","waiting","recovering","sending","workflow","preparing_input","input_ready"}:
                 progress={"reasoning":reasoning,"phase":phase,"stop":msg.get("stop") is True}
+                if msg.get("send_status") in {"clicked","uncertain","not_clicked","confirmed","unconfirmed"}:
+                    progress["send_status"]=msg["send_status"]
+                    if msg.get("send_evidence") in {"generation","new_user_turn","new_response","composer_cleared","unchanged","empty","changed","missing"}:
+                        progress["send_evidence"]=msg["send_evidence"]
                 if msg.get("stream_source") in ("observer+poll","poll"):progress["stream_source"]=msg["stream_source"]
                 if msg.get("insert_method") in ("native_value","editor_transaction","document_replace"):progress["insert_method"]=msg["insert_method"]
                 if isinstance(msg.get("verification"),dict):
@@ -376,7 +386,9 @@ class Bridge:
                             await self.event("chat.input_verification."+data["phase"],model["name"],rid,data["verification"])
                         if data.get("phase")=="input_ready":
                             await self.event("chat.input_ready",model["name"],rid," · ".join(f"{key}={data[key]}" for key in ("elapsed_ms","prepare_ms","paste_ms","snapshot_ms","chars","insert_method") if key in data))
-                        if data.get("phase")=="waiting" and "elapsed_ms" in data:await self.event("chat.submitted",model["name"],rid,f'{data["elapsed_ms"]} ms')
+                        if data.get("send_status"):
+                            await self.event("chat.send_"+data["send_status"],model["name"],rid,data.get("send_evidence"))
+                        if data.get("phase")=="waiting" and "elapsed_ms" in data and data.get("send_status") in (None,"confirmed"):await self.event("chat.submitted",model["name"],rid,f'{data["elapsed_ms"]} ms')
                         if data.get("phase")=="recovering":await self.event("recovery.start",model["name"],rid)
                         if data.get("phase")=="workflow":
                             await self.event("workflow.step."+data["status"],model["name"],rid,f'{data["action"]} · {data["step"]}/{data["total"]} · {data["operation"]}')
@@ -690,6 +702,7 @@ class Bridge:
         async def create_key(data:ApiKeyInput):
             profiles=await self.models()
             existing={m["name"] for m in profiles}|{m["name"]+"/"+v for m in profiles for v in m.get("variants",{})}
+            existing.update("virtual/"+g.id for g in self.smart.config.groups)
             if not set(data.models)<=existing:raise HTTPException(422,"Unknown model scope")
             key="wb_api_"+secrets.token_urlsafe(32)
             item={"id":str(uuid4()),"name":data.name.strip(),"digest":digest_key(key),"scope":json.dumps(data.models),"created_at":now(),"revoked":False}
@@ -727,7 +740,10 @@ class Bridge:
         @app.get("/v1/models")
         async def api_models(scope=Depends(self.api_access)):
             from .providers import visible_models
-            return {"object":"list","data":[{"id":model_id,"object":"model","owned_by":"webbridge","webbridge":{"reasoning_efforts":[n.removeprefix("reasoning_") for n,steps in m.get("workflows",{}).items() if n.startswith("reasoning_") and steps]}} for m in await self.models() for model_id in visible_models(m,scope)]}
+            models=await self.models()
+            result= {"object":"list","data":[{"id":model_id,"object":"model","owned_by":"webbridge","webbridge":{"reasoning_efforts":[n.removeprefix("reasoning_") for n,steps in m.get("workflows",{}).items() if n in {"reasoning_none","reasoning_minimal","reasoning_low","reasoning_medium","reasoning_high","reasoning_xhigh"} and steps]}} for m in models for model_id in visible_models(m,scope)]}
+            result["data"].extend({"id":name,"object":"model","owned_by":"webbridge","webbridge":{"virtual":True,"conversation_id_required":True}} for name in self.smart.virtual_ids(models,scope))
+            return result
 
         @app.post("/v1/chat/completions")
         async def chat(payload:ChatInput,request:Request,scope=Depends(self.api_access)):
@@ -758,10 +774,20 @@ class Bridge:
 
         async def execute_chat(payload:ChatInput,request:Request,scope,playground=False):
             from .providers import split_model, variant_for
+            request_started=time.monotonic()
+            rid="chatcmpl-"+uuid4().hex
+            public_model=payload.model
+            route_capacity=None
+            route_identity=None
+            route_priority=50
+            if public_model.startswith("virtual/") and self.smart.group(public_model):
+                destination,route_capacity,route_identity,route_priority=await self.smart.resolve(payload,request,scope,rid)
+                payload=payload.model_copy(update={"model":destination})
             provider,variant_id=split_model(payload.model)
             if scope and payload.model not in scope:raise HTTPException(403,"API key cannot access this model")
             m=await self.get(provider)
             if variant_id:variant_for(m,variant_id)
+            if route_identity is not None and self.smart.identity(m)!=route_identity:raise HTTPException(409,"Routing destination changed; request not submitted")
             if payload.webbridge.account and payload.webbridge.account!="default":
                 target=await self.get(payload.webbridge.account)
                 if not target.get("account_profile") or (target.get("source_model") or target["name"])!=(m.get("source_model") or m["name"]) or website_origin(target["url"])!=website_origin(m["url"]):
@@ -787,7 +813,7 @@ class Bridge:
             protocol_context=structured or any(x["role"]=="tool" or x.get("tool_calls") for x in payload.messages)
             # Conversations are isolated by model AND caller credential. No plaintext history is retained.
             caller=hashlib.sha256((request.headers.get("authorization") or request.cookies.get("wb_session") or "").encode()).hexdigest()
-            namespace=caller+":"+m["profile"]+(":"+payload.model if variant_id else "")
+            namespace=caller+":"+m["profile"]+(":"+payload.model if variant_id else "")+(":"+public_model if route_capacity is not None else "")
             def history_hash(messages):
                 return hashlib.sha256(json.dumps(messages,ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()).hexdigest()
             config=m.get("session") or {}
@@ -796,8 +822,15 @@ class Bridge:
             if payload.webbridge.conversation_id:
                 conversation=str(uuid5(NAMESPACE_URL,namespace+":"+mode+":"+payload.webbridge.conversation_id))
             else:
-                previous=self.conversation_history.get((namespace,mode,history_hash(payload.messages[:-1]))) if len(payload.messages)>1 else None
+                cut=len(payload.messages)-1
+                if payload.messages[-1]["role"]=="tool":
+                    while cut>0 and payload.messages[cut-1]["role"]=="tool":cut-=1
+                previous=self.conversation_history.get((namespace,mode,history_hash(payload.messages[:cut]))) if cut else None
                 conversation=previous if isinstance(previous,str) else str(uuid4())
+            retry_signature=(namespace,mode,history_hash(payload.messages))
+            if not payload.webbridge.conversation_id and not payload.webbridge.new_chat and isinstance(previous,str):
+                retry=self.preparation_retries.get(retry_signature)
+                if retry and time.monotonic()-retry[1]<180:conversation=retry[0]
             if config.get("fresh_each_request"):
                 if payload.webbridge.history_mode=="append":raise HTTPException(422,"Fresh session requires full transcript history")
                 conversation=str(uuid4())
@@ -809,7 +842,6 @@ class Bridge:
             if not prompt.strip() or len(prompt)>limit or total_chars>limit:
                 await self.event("chat.request_rejected",m["name"],detail=f"last={len(prompt)} · total={total_chars} · limit={limit}")
                 raise HTTPException(422,f"Invalid prompt length (last={len(prompt)}, total={total_chars}, limit={limit})")
-            rid="chatcmpl-"+uuid4().hex
             created=int(datetime.now(timezone.utc).timestamp())
             include_reasoning=playground or payload.webbridge.include_reasoning
             from .activity import Activity
@@ -818,11 +850,17 @@ class Bridge:
 
             async def execute(on_delta=None,on_progress=None,get_published=None):
                 queued=time.monotonic()
-                if self.locks[m["name"]].locked() and on_progress:await on_progress({"phase":"queued","reasoning":"","stop":False})
-                async with self.locks[m["name"]]:
+                site=(m["client_id"],website_origin(m["url"]))
+                conversation_key=(namespace,mode,conversation)
+                if self.scheduler.busy(self.locks[m["name"]],site,conversation_key) and on_progress:await on_progress({"phase":"queued","reasoning":"","stop":False})
+                async with self.smart.scheduled(self.locks[m["name"]],site,conversation_key,payload.model,route_capacity,route_priority,exclusive=self.smart.config.recovery_coordination and bool((m.get("recovery") or {}).get("enabled") or (m.get("fallback") or {}).get("enabled"))):
                     await self.event("chat.queue",m["name"],rid,f"{round((time.monotonic()-queued)*1000)} ms")
 
                     latest=await self.get(m["name"])
+                    if route_identity is not None:
+                        group=self.smart.group(public_model)
+                        if not self.smart.config.routing or not group or not any(x.model==payload.model for x in group.members) or self.smart.identity(latest)!=route_identity or payload.model not in self.smart.safe_models(await self.models(),scope):
+                            raise HTTPException(409,"Routing destination or permission changed; request not submitted")
                     if latest["status"]!="ready": raise HTTPException(409,"Model configuration changed")
                     variant=variant_for(await self.get(provider),variant_id) if variant_id else None
                     workflows=latest.get("workflows",{})
@@ -844,9 +882,10 @@ class Bridge:
                         prepared.append((steps,value,action))
                     # A new conversation owns a separate browser tab. Initialize only once.
                     if on_progress:await on_progress({"phase":"preparing","reasoning":"","stop":False})
-                    opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"account_profile":bool(latest.get("account_profile")),"rebuild_expired":len(payload.messages)>1 and payload.webbridge.history_mode!="append","home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=55)
+                    open_started=time.monotonic()
+                    opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"account_profile":bool(latest.get("account_profile")),"rebuild_expired":len(payload.messages)>1 and payload.webbridge.history_mode!="append","home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=135)
                     if not opened or not isinstance(opened.get("created"),bool):raise HTTPException(502,"Browser extension must be updated for conversation tabs")
-                    if opened["created"]:await self.event("conversation.opened",m["name"],rid,"idle_reused="+str(bool(opened.get("idle_reused"))).lower())
+                    if opened["created"]:await self.event("conversation.opened",m["name"],rid,"idle_reused="+str(bool(opened.get("idle_reused"))).lower()+f" · elapsed_ms={round((time.monotonic()-open_started)*1000)}")
                     message=prompt
                     if payload.webbridge.history_mode!="append" and not protocol_context:
                         message=jb.transcript_prompt(payload.messages)
@@ -918,7 +957,13 @@ class Bridge:
                     await self.event("chat.history_forwarded",m["name"],rid,f"mode={payload.webbridge.history_mode} · supplied_turns={len(payload.messages)} · forwarded_turns={len(context_source)-context_report['omitted_turns'] if context_report and context_report['mode']=='compact' else len(messages) if protocol_context else len(payload.messages) if payload.webbridge.history_mode!='append' else 1} · prompt_chars={len(message)}")
                     if len(message)>200000:raise HTTPException(422,"Conversation exceeds browser prompt budget; shorten the supplied history or use a destination with a larger context.")
                     for steps,value,action in prepared:
-                        await self.rpc(latest,"workflow",{"conversation":conversation,"steps":steps,"value":value,"action":action,"reasoning_preset":action.startswith("reasoning_"),"allow_recovery":True},timeout=120,on_progress=on_progress)
+                        try:
+                            await self.rpc(latest,"workflow",{"conversation":conversation,"steps":steps,"value":value,"action":action,"reasoning_preset":action.startswith("reasoning_"),"reasoning_verify":next(iter(workflows.get(action+"_confirm",[])),None) if action.startswith("reasoning_") else None,"allow_recovery":True},timeout=120,on_progress=on_progress)
+                        except HTTPException as error:
+                            if action.startswith("reasoning_") and "before click" in str(error.detail):
+                                self.preparation_retries[retry_signature]=(conversation,time.monotonic())
+                                while len(self.preparation_retries)>512:self.preparation_retries.pop(next(iter(self.preparation_retries)))
+                            raise
                     if variant and variant["steps"]:
                         await self.rpc(latest,"workflow",{"conversation":conversation,"steps":variant["steps"],"value":"","action":"activate_model","reasoning_preset":True,"allow_recovery":False},timeout=120,on_progress=on_progress)
                     if on_progress:await on_progress({"phase":"preparing_message","reasoning":"","stop":False})
@@ -939,6 +984,7 @@ class Bridge:
                             await self.event("chat.stream_extract",m["name"],rid,f"attempt={stream_stats['attempt']} · mode={mode} · raw_chars={len(snapshot)} · content_chars={len(prefix)}")
                         stream_stats["max_content"]=max(stream_stats["max_content"],len(prefix))
                         if prefix:await on_delta((mode,prefix))
+                    self.preparation_retries.pop(retry_signature,None)
                     answer=await ask(message,structured_delta if protocol_context and on_delta else on_delta,on_progress)
                     if protocol_context:
                         managed_repair=(agent_mode["enabled"] or compat_active) and agent_mode["auto_repair"]
@@ -1013,6 +1059,19 @@ class Bridge:
                         self.conversation_history[signature]=conversation if previous in (None,conversation) and signature not in self.conversation_history else (conversation if previous==conversation else False)
                         while len(self.conversation_history)>512:self.conversation_history.pop(next(iter(self.conversation_history)))
                     return result
+            execute_inner=execute
+            async def execute(*args,**kwargs):
+                outcome="cancelled"
+                try:
+                    result=await execute_inner(*args,**kwargs)
+                    outcome="done"
+                    return result
+                except asyncio.CancelledError:raise
+                except Exception:
+                    outcome="error"
+                    raise
+                finally:
+                    await self.event("smart.request."+outcome,public_model,rid,f"{round((time.monotonic()-request_started)*1000)} ms")
             if not payload.stream:
                 reasoning=""
                 summaries=[activity.incoming(payload.messages)] if activity_enabled else []
@@ -1025,7 +1084,7 @@ class Bridge:
                 if activity_enabled:summaries.append(activity.calls(result.get("tool_calls",[])))
                 combined="".join(summaries)+(reasoning if include_reasoning else "")
                 if combined:result["reasoning_content"]=combined
-                return {"id":rid,"object":"chat.completion","created":created,"model":payload.model if variant_id else m["name"],"choices":[{"index":0,"message":result,"finish_reason":finish}]}
+                return {"id":rid,"object":"chat.completion","created":created,"model":public_model if route_capacity is not None else payload.model if variant_id else m["name"],"choices":[{"index":0,"message":result,"finish_reason":finish}]}
             # Live append-only deltas are the default, including reasoning presets.
             # Explicit buffered mode remains available for clients that request it.
             buffered=not playground and payload.webbridge.stream_mode=="buffered"
@@ -1036,6 +1095,7 @@ class Bridge:
                 emitted_chunks=0
                 emitted_chars=0
                 stream_started=time.monotonic()
+                first_wire_content=True
                 await self.event("chat.stream_open",m["name"],rid,f"structured={protocol_context} · buffered={buffered} · format={protocol['format']}")
                 async def delta(s):
                     nonlocal first_content
@@ -1056,7 +1116,7 @@ class Bridge:
                     except Exception as e:
                         if isinstance(e,HTTPException):
                             message=str(e.detail)
-                            code={409:"browser_error",422:"invalid_request",503:"browser_offline",504:"timeout"}.get(e.status_code,"server_error")
+                            code={409:"browser_error",422:"invalid_request",429:"queue_full",503:"browser_offline",504:"timeout"}.get(e.status_code,"server_error")
                             if message.startswith("Structured response"):code="invalid_model_response"
                         else:
                             import logging
@@ -1067,10 +1127,15 @@ class Bridge:
                         await q.put(("error",(code,message)))
                 task=asyncio.create_task(work())
                 sent="";reasoning="";content_stream=AppendOnly(stability=32);reason_stream=AppendOnly(stability=32)
+                async def mark_first_wire():
+                    nonlocal first_wire_content
+                    if first_wire_content:
+                        first_wire_content=False
+                        await self.event("smart.request.ttft",public_model,rid,f"{round((time.monotonic()-request_started)*1000)} ms")
                 def chunk(content=None,finish=None,reason=None,extra=None):
                     d={"reasoning_content":reason} if reason is not None else {"content":content} if content is not None else ({} if finish else {"role":"assistant"})
                     if extra:d.update(extra)
-                    return "data: "+json.dumps({"id":rid,"object":"chat.completion.chunk","created":created,"model":payload.model if variant_id else m["name"],"choices":[{"index":0,"delta":d,"finish_reason":finish}]})+"\n\n"
+                    return "data: "+json.dumps({"id":rid,"object":"chat.completion.chunk","created":created,"model":public_model if route_capacity is not None else payload.model if variant_id else m["name"],"choices":[{"index":0,"delta":d,"finish_reason":finish}]})+"\n\n"
                 try:
                     yield chunk()
                     if activity_enabled and not buffered:
@@ -1089,6 +1154,7 @@ class Bridge:
                             emitted_chars+=len(value)
                             if emitted_chunks==1:
                                 await self.event("chat.stream_sse_first",m["name"],rid,f"chars={len(value)} · elapsed_ms={round((time.monotonic()-stream_started)*1000)}")
+                            await mark_first_wire()
                             yield chunk(value)
                             continue
                         if kind=="progress":
@@ -1112,7 +1178,7 @@ class Bridge:
                                     part=content_stream.update(result.get("content") or "",final=True)
                                 except ValueError:
                                     yield "data: "+json.dumps({"error":{"message":"Structured content changed after streaming","type":"stream_correction"}})+"\n\n";break
-                                if part:yield chunk(part)
+                                if part:await mark_first_wire();yield chunk(part)
                                 if result.get("refusal"):yield chunk(extra={"refusal":result["refusal"]})
                                 if activity_enabled:
                                     line=activity.calls(result.get("tool_calls",[]))
@@ -1120,20 +1186,21 @@ class Bridge:
                                         await self.event("chat.activity_tools",m["name"],rid,", ".join(c["function"]["name"] for c in result["tool_calls"]))
                                         yield chunk(reason=line)
                                 for index,call in enumerate(result.get("tool_calls",[])):
+                                    await mark_first_wire()
                                     yield chunk(extra={"tool_calls":[{"index":index,**call}]})
                                 yield chunk(finish=result["finish_reason"]);break
                             value=result["content"]
                         if buffered and kind=="delta":continue
                         if protocol_context and kind=="delta":
                             part=content_stream.update(value)
-                            if part:yield chunk(part)
+                            if part:await mark_first_wire();yield chunk(part)
                             continue
                         if playground:
                             if not value.startswith(sent):
                                 yield "data: "+json.dumps({"webbridge_snapshot":value})+"\n\n"
                                 sent=value
                             if len(value)>len(sent):
-                                yield chunk(value[len(sent):]);sent=value
+                                await mark_first_wire();yield chunk(value[len(sent):]);sent=value
                         else:
                             try:
                                 if kind=="done" and include_reasoning:
@@ -1141,7 +1208,7 @@ class Bridge:
                                     except ValueError:part=""
                                     if part:yield chunk(reason=part)
                                 part=content_stream.update(value,final=kind=="done")
-                                if part:yield chunk(part)
+                                if part:await mark_first_wire();yield chunk(part)
                             except ValueError as e:
                                 await self.event("stream.correction",m["name"],detail=str(e))
                                 yield "data: "+json.dumps({"error":{"message":str(e),"type":"stream_correction"}})+"\n\n";break

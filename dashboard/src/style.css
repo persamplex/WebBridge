@@ -309,3 +309,25 @@ button.performance-stat:hover{border-color:var(--accent)}
 .overview-quick-stats{display:flex;gap:16px;color:var(--muted);font-size:12px;flex-wrap:wrap}
 .overview-quick-stats b{color:var(--text);margin-inline-start:5px;font-size:16px}
 .shell.no-motion .hero::before,.shell.no-motion .hero .herovis::after{animation:none!important}
+
+/* Smart Engine frontend preview */
+.smart-page{display:grid;gap:14px;max-width:1100px;margin-inline:auto}
+.smart-page .card{margin:0}
+.smart-tabs{display:flex;gap:8px;flex-wrap:wrap}
+.smart-tabs .smart-selected{border-color:var(--accent);color:var(--accent);background:var(--accentbg)}
+.smart-intro,.smart-observe{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}
+.smart-intro h2{margin:7px 0;font-size:21px}
+.smart-intro p,.smart-observe p,.smart-feature p{color:var(--muted);font-size:12px;line-height:1.75}
+.smart-state{display:flex;align-items:center;gap:7px;white-space:nowrap;font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:8px;padding:8px 11px}
+.smart-state i{width:7px;height:7px;border-radius:50%;background:var(--muted)}
+.smart-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+.smart-features{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.smart-feature{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:15px;border:1px solid var(--line);border-radius:10px;background:var(--panel2)}
+.smart-feature h3{font-size:13px;margin:0 0 5px}
+.smart-feature input:disabled{opacity:.55;cursor:not-allowed}
+.smart-observe h2{font-size:15px;margin-bottom:5px}
+@media(max-width:780px){.smart-features{grid-template-columns:1fr}.smart-metrics{grid-template-columns:1fr}}
+
+.smart-group{border:1px solid var(--border);border-radius:12px;padding:12px;margin:12px 0}.smart-group .formrow,.smart-page .formrow{flex-wrap:wrap;align-items:end;gap:12px}.smart-group label,.smart-page .formrow label{min-width:110px;flex:1}.smart-group input,.smart-group select{width:100%;margin-top:5px}
+
+.smart-bars{display:grid;gap:8px;margin-block:16px}.smart-bars>div{display:grid;grid-template-columns:45px 1fr 95px;align-items:center;gap:10px}.smart-bar-track{height:8px;background:var(--border);border-radius:8px;overflow:hidden}.smart-bar-track>div{height:100%;background:#48a9c5;border-radius:8px}.smart-group details{margin-block:10px}.smart-group code{overflow-wrap:anywhere}.smart-page td small{display:block;opacity:.7}

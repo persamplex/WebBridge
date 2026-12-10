@@ -1,12 +1,13 @@
 importScripts("accounts.js");
 let socket, timer, reconnectTimer, attempt = 0, generation = 0;
 const jobs = new Map();
+const reasoningApplied=new Map();
 // Presentation only: ownership is granted exclusively for extension-created tabs.
 const managedTabKey=id=>"wb_managed_group_"+id;
 let managedGroupChain=Promise.resolve();
 async function reconcileManagedGroups(newTab=null,origin=null){
- const all=await chrome.storage.session.get(null);
- const records=Object.entries(all).filter(([k])=>k.startsWith("wb_managed_group_"));
+ const all=await chrome.storage.session.get(null),durable=await chrome.storage.local.get(null);
+ const records=Object.entries({...durable,...all}).filter(([k])=>k.startsWith("wb_managed_group_"));
  const byWindow=new Map();
  for(const [key,record] of records){
    try{
@@ -39,12 +40,13 @@ async function reconcileManagedGroups(newTab=null,origin=null){
      movable.push(entry);
    }
    if(!movable.length)continue;
+   if(group===null){const existing=await chrome.tabGroups.query({windowId,title:"WebBridge",color:"cyan"});if(existing.length)group=existing.sort((a,b)=>a.id-b.id)[0].id}
    const move=movable.filter(e=>e.tab.groupId!==group);
    if(group===null)group=await chrome.tabs.group({tabIds:movable.map(e=>e.tab.id),createProperties:{windowId}});
    else if(move.length)await chrome.tabs.group({groupId:group,tabIds:move.map(e=>e.tab.id)});
    const saved={};
    for(const e of movable)saved[managedTabKey(e.tab.id)]={group,origin:e.origin};
-   await chrome.storage.session.set(saved);
+   await chrome.storage.local.set(saved);await chrome.storage.session.set(saved);
    await chrome.tabGroups.update(group,{title:"WebBridge",color:"cyan"});
  }
 }
@@ -91,7 +93,17 @@ const idleTabs=new Map(),idleClaims=new Map(),idleRetry=new Map(),openingKeys=ne
 const idleStorageKey="wb_idle_owned_v2";
 let idleEnabled=false,idleTargets=[],idleSweep=false,idleAgain=false,idleEpoch=0,idleTimer=null,idleRestored=false;
 let idleStorageChain=Promise.resolve(),idlePreferred=null;
-const IDLE_CAP=1, IDLE_MAX_AGE=30*60*1000;
+const IDLE_CAP_PER_SITE=1; // One spare per eligible origin, not per model.
+// Healthy idle tabs have no age limit. Conversation TTL starts at binding.
+const idleLastReports=new Map(),idleLastProbeAt=new Map();
+function idleReport(stage,reason="",profile=null){
+ const message={type:"idle_status",stage,reason,profile,spares:idleTabs.size,claims:idleClaims.size};
+ const fingerprint=JSON.stringify(message);
+ const key=profile||"global";
+ if(fingerprint===idleLastReports.get(key))return;
+ if(stage==="preparing"){if(Date.now()-(idleLastProbeAt.get(key)||0)<2000)return;idleLastProbeAt.set(key,Date.now())}
+ if(socket?.readyState===WebSocket.OPEN&&state.status==="connected"){socket.send(fingerprint);idleLastReports.set(key,fingerprint)}
+}
 function idleOrigin(value){try{return new URL(value).origin}catch{return ""}}
 function idleHome(value){try{const u=new URL(value);return ["http:","https:"].includes(u.protocol)&&!u.username&&!u.password?u.href:""}catch{return ""}}
 function idleTargetKey(t){return JSON.stringify([t.profile||"",t.version||0,idleHome(t.home_url)])}
@@ -100,8 +112,8 @@ function idleTargetMap(){const map=new Map();for(const t of idleEnabled?idleTarg
  if(origin&&home&&idleOrigin(home)===origin&&!map.has(origin))map.set(origin,{...t,home_url:home});
  }if(idlePreferred){const [origin,profile]=idlePreferred;const match=idleTargets.find(t=>idleOrigin(t.url)===origin&&t.profile===profile&&idleHome(t.home_url)&&idleOrigin(t.home_url)===origin);if(match){map.delete(origin);return new Map([[origin,{...match,home_url:idleHome(match.home_url)}],...map])}}return map}
 function persistIdle(){
- const records=[...idleTabs.values(),...idleClaims.values()].map(({id,home,client,origin,targetKey,created})=>({id,home,client,origin,targetKey,created}));
- idleStorageChain=idleStorageChain.catch(()=>{}).then(()=>chrome.storage.session.set({[idleStorageKey]:records}));
+ const records=[...idleTabs.values()].map(({id,home,resolvedHome,client,origin,targetKey,created,ready})=>({id,home,resolvedHome,client,origin,targetKey,created,ready:!!ready}));
+ idleStorageChain=idleStorageChain.catch(()=>{}).then(async()=>{await chrome.storage.local.set({[idleStorageKey]:records});await chrome.storage.session.set({[idleStorageKey]:records})});
  return idleStorageChain;
 }
 function idleProtected(id){return studioTabs.has(id)||[...jobs.values()].some(j=>j.tab===id)}
@@ -111,25 +123,55 @@ async function safeDisposeIdle(entry){
   if(tab.active||tab.audible||tab.pinned||tab.incognito||idleProtected(entry.id)||all["studio_"+entry.id]||
     Object.entries(all).some(([k,v])=>(k.startsWith("profile_")||k.startsWith("conversation_"))&&v===entry.id))return false;
   // Only close a still-owned page on its original URL, never a user's redirected tab.
-  if(idleHome(tab.url)!==entry.home&&tab.url!=="about:blank"&&tab.url!=="")return false;
+  if(idleHome(tab.url)!==(entry.resolvedHome||entry.home)&&tab.url!=="about:blank"&&tab.url!==""&&(entry.ready||idleOrigin(tab.url)!==entry.origin))return false;
   const fresh=await chrome.tabs.get(entry.id);
   if(fresh.active||fresh.audible||fresh.pinned||idleProtected(entry.id)||fresh.url!==tab.url)return false;
   await chrome.tabs.remove(entry.id);return true;
  }catch{return false}
 }
+let idleRestorePromise=null;
 async function restoreIdleOwnership(){
  if(idleRestored)return;
- idleRestored=true;
- const stored=(await chrome.storage.session.get(idleStorageKey))[idleStorageKey]||[];
- // After worker restart, never trust old readiness or claim state. Clean up only still-owned pages.
- for(const entry of stored.slice(0,32))if(Number.isInteger(entry.id)&&idleHome(entry.home)===entry.home)await safeDisposeIdle(entry);
- await persistIdle();
+ if(idleRestorePromise)return idleRestorePromise;
+ idleRestorePromise=(async()=>{
+  if(!idleEnabled||state.status!=="connected")return;
+  const all=await chrome.storage.session.get(null), durable=await chrome.storage.local.get([idleStorageKey,"wb_idle_preferred"]);
+  if(!idlePreferred&&Array.isArray(durable.wb_idle_preferred))idlePreferred=durable.wb_idle_preferred;
+  const stored=durable[idleStorageKey]??all[idleStorageKey]??[];
+  const restoreSocket=socket,restoreEpoch=idleEpoch;
+  for(const entry of stored.slice(0,32)){
+   if(!Number.isInteger(entry.id)||entry.client!==state.clientId||idleHome(entry.home)!==entry.home||idleClaims.has(entry.id))continue;
+   if(Object.entries(all).some(([k,v])=>(k.startsWith("profile_")||k.startsWith("conversation_"))&&v===entry.id)||all["studio_"+entry.id])continue;
+   const target=idleTargets.find(t=>idleTargetKey(t)===entry.targetKey&&idleOrigin(t.url)===entry.origin);
+   const tab=await chrome.tabs.get(entry.id).catch(()=>null);
+   if(!target||!tab||!idleEligible(entry,tab)||tab.discarded||idleTabs.has(entry.origin))continue;
+   // Revalidate after an extension restart, not during the normal claim path.
+   try{
+    if(!(await agentCall({tab:tab.id,ws:socket,cancelled:false,origin:entry.origin},"idle_ready",{...target,session:{...target.session,home_url:entry.resolvedHome||entry.home}})).ready)continue;
+    if(socket!==restoreSocket||idleEpoch!==restoreEpoch||!idleEnabled||idleProtected(entry.id))return;
+    idleTabs.set(entry.origin,{...entry,ready:true,created:Date.now()});idlePreferred=[entry.origin,target.profile];idleReport("ready","restored",target.profile);
+   }catch{}
+  }
+  idleRestored=true;await persistIdle();
+ })();
+ try{await idleRestorePromise}finally{idleRestorePromise=null}
 }
 function scheduleIdle(delay=0){
  if(idleTimer!==null){if(delay!==0)return;clearTimeout(idleTimer);idleTimer=null}
- idleTimer=setTimeout(()=>{idleTimer=null;void maintainIdle().catch(()=>{})},delay);
+ idleTimer=setTimeout(()=>{idleTimer=null;void maintainIdle().catch(()=>idleReport("failed","maintenance_error"))},delay);
+}
+let smartTabLimit=0,managedCreationChain=Promise.resolve();
+async function createManagedTab(url){
+ if(!smartTabLimit)return chrome.tabs.create({url,active:false});
+ const task=managedCreationChain.catch(()=>{}).then(async()=>{
+   if(smartTabLimit&&(await chrome.tabs.query({})).length>=smartTabLimit)throw Error("Smart browser tab limit reached; request not submitted");
+   return chrome.tabs.create({url,active:false});
+ });
+ managedCreationChain=task.catch(()=>{});
+ return task;
 }
 function idleSettings(message){
+ if(Number.isInteger(message.smart_tab_limit)&&message.smart_tab_limit>=0&&message.smart_tab_limit<=200)smartTabLimit=message.smart_tab_limit;
  if(typeof message.idle_page!=="boolean")return;
  const targets=Array.isArray(message.idle_targets)?message.idle_targets:[];
  if(idleEnabled!==message.idle_page||JSON.stringify(idleTargets)!==JSON.stringify(targets)){idleEpoch++;idleRetry.clear();idleEnabled=message.idle_page;idleTargets=targets}
@@ -154,7 +196,7 @@ function releaseIdleUser(id){
  if(changed){void persistIdle().catch(()=>{});scheduleIdle(1000)}
 }
 function idleEligible(entry,tab){
- return tab&&!tab.audible&&!tab.pinned&&!tab.incognito&&tab.status==="complete"&&idleHome(tab.url)===entry.home&&!idleProtected(entry.id);
+ return tab&&!tab.audible&&!tab.pinned&&!tab.incognito&&tab.status==="complete"&&idleHome(tab.url)===(entry.resolvedHome||entry.home)&&!idleProtected(entry.id);
 }
 async function maintainIdle(){
  if(idleSweep){idleAgain=true;return}
@@ -163,47 +205,75 @@ async function maintainIdle(){
   await restoreIdleOwnership();
   const ws=socket,client=state.clientId,epoch=idleEpoch;
   const connected=state.status==="connected"&&ws?.readyState===WebSocket.OPEN;
-  const candidates=connected?idleTargetMap():new Map();
-  let selected;for(const item of candidates){const [origin]=item;if(!idleBusy(origin)&&(idleRetry.get(origin)||0)<=Date.now()&&await chrome.permissions.contains({origins:[origin+"/*"]})){selected=item;break}}
-  const targets=new Map(selected?[selected]:[]);
+  if(!connected)return;
+  const candidates=idleTargetMap();
+  const targets=candidates;
+  if(!idleEnabled)idleReport("disabled");else if(!targets.size)idleReport("waiting","no_eligible_target");
   for(const [origin,entry] of idleTabs){
+   if(idleCreating.has(origin))continue;
    const target=targets.get(origin);
-   let valid=!!target&&entry.client===client&&entry.targetKey===idleTargetKey(target)&&Date.now()-entry.created<IDLE_MAX_AGE&&!idleBusy(origin);
-   if(valid){try{const tab=await chrome.tabs.get(entry.id);valid=tab.status==="loading"&&idleHome(tab.pendingUrl||tab.url)===entry.home&&!tab.pinned&&!tab.audible&&!tab.incognito&&!idleProtected(entry.id)||idleEligible(entry,tab)&&!tab.discarded;valid=valid&&await chrome.permissions.contains({origins:[origin+"/*"]})}catch{valid=false}}
+   let valid=!!target&&entry.client===client&&entry.targetKey===idleTargetKey(target)&&!idleBusy(origin);
+   if(valid){try{const tab=await chrome.tabs.get(entry.id);valid=tab.status==="loading"&&idleHome(tab.pendingUrl||tab.url)===(entry.resolvedHome||entry.home)&&!tab.pinned&&!tab.audible&&!tab.incognito&&!idleProtected(entry.id)||idleEligible(entry,tab)&&!tab.discarded;valid=valid&&await chrome.permissions.contains({origins:[origin+"/*"]})}catch{valid=false}}
    if(!valid)await discardIdle(origin,entry);
   }
   for(const origin of idleRetry.keys())if(!candidates.has(origin)||idleRetry.get(origin)<=Date.now())idleRetry.delete(origin);
   for(const [origin,target] of targets){
    if(!idleEnabled||socket!==ws||state.clientId!==client||idleEpoch!==epoch)break;
-   if(idleTabs.size+idleClaims.size+idleCreating.size>=IDLE_CAP||idleRetry.has(origin)||idleBusy(origin)||openingOrigins.has(origin))continue;
-   if(!await chrome.permissions.contains({origins:[origin+"/*"]})||!idleEnabled||socket!==ws||idleEpoch!==epoch||idleBusy(origin)||openingOrigins.has(origin))continue;
+   if(idleTabs.has(origin)||idleCreating.has(origin)||[...idleClaims.values()].some(e=>e.origin===origin)||idleRetry.has(origin)||idleBusy(origin)||openingOrigins.has(origin))continue;
+   const task=(async()=>{
+   if(!idleEnabled||socket!==ws||state.clientId!==client||idleEpoch!==epoch)return;
+   if(idleTabs.has(origin)||[...idleClaims.values()].some(e=>e.origin===origin)||idleRetry.has(origin)||idleBusy(origin)||openingOrigins.has(origin))return;
+   if(!await chrome.permissions.contains({origins:[origin+"/*"]})||!idleEnabled||socket!==ws||idleEpoch!==epoch||idleBusy(origin)||openingOrigins.has(origin))return;
    let entry;
    try{
+    if(smartTabLimit&&(await chrome.tabs.query({})).length>=smartTabLimit){idleRetry.set(origin,Date.now()+15000);scheduleIdle(15000);return;}
+    idleReport("creating","",target.profile);
     const creation=(async()=>{
-      const tab=await chrome.tabs.create({url:target.home_url,active:false});
+      const tab=await createManagedTab(target.home_url);
       entry={id:tab.id,home:target.home_url,client,origin,targetKey:idleTargetKey(target),created:Date.now(),ready:false};
       idleTabs.set(origin,entry);await persistIdle();
+      idleReport("loading","",target.profile);
       await markManagedTab(tab,origin);
       return tab;
     })();
-    idleCreating.set(origin,creation);
-    let tab;try{tab=await creation}finally{idleCreating.delete(origin)}
-    if(idleEpoch!==epoch||idleBusy(origin)||socket!==ws){await discardIdle(origin,entry);continue}
+    const tab=await creation;
+    if(idleEpoch!==epoch||idleBusy(origin)||socket!==ws){await discardIdle(origin,entry);return}
     const job={tab:tab.id,ws,cancelled:false,origin};
-    const until=Date.now()+25000;
+    const until=Date.now()+45000;
+    let lastReason="loading";
     while(Date.now()<until&&idleEnabled&&idleTabs.get(origin)===entry&&socket===ws&&idleEpoch===epoch&&!idleBusy(origin)){
-     try{if(idleEligible(entry,await chrome.tabs.get(tab.id))&&(await agentCall(job,"idle_ready",target)).ready){entry.ready=true;break}}catch{}
+     try{
+      const current=await chrome.tabs.get(tab.id);
+      if(current.status==="complete"&&!current.pinned&&!current.audible&&!current.incognito&&!current.discarded&&!idleProtected(entry.id)&&idleOrigin(current.url)===origin){
+       const resolved=idleHome(current.url);
+       const probe=await agentCall(job,"idle_ready",{...target,session:{...target.session,home_url:resolved}});
+       if(probe.ready){entry.resolvedHome=resolved;entry.ready=true;await persistIdle();idleReport("ready","",target.profile);break}
+       lastReason=probe.reason||"composer_not_ready";
+      }else lastReason=current.status!=="complete"?"loading":idleHome(current.url)!==entry.home?"home_url_mismatch":"tab_ineligible";
+     }catch{lastReason="agent_unavailable"}
+     idleReport("preparing",lastReason,target.profile);
      await pause(250);
     }
-    if(!entry.ready||!idleEnabled||socket!==ws||idleEpoch!==epoch||idleBusy(origin)){idleRetry.set(origin,Date.now()+60000);await discardIdle(origin,entry)}
-   }catch{idleRetry.set(origin,Date.now()+60000);if(entry)await discardIdle(origin,entry)}
+    if(!entry.ready||!idleEnabled||socket!==ws||idleEpoch!==epoch||idleBusy(origin)){if(socket===ws&&idleEnabled){idleReport("failed",lastReason,target.profile);idleRetry.set(origin,Date.now()+60000);await discardIdle(origin,entry);scheduleIdle(60000)}}
+   }catch{idleReport("failed","create_or_storage_error",target.profile);idleRetry.set(origin,Date.now()+60000);if(entry)await discardIdle(origin,entry)}
+   })();
+   idleCreating.set(origin,task);
+   void task.catch(()=>{}).finally(()=>{if(idleCreating.get(origin)===task)idleCreating.delete(origin);scheduleIdle()});
   }
  }finally{idleSweep=false;if(idleAgain){idleAgain=false;scheduleIdle(250)}}
 }
 async function takeIdle(origin,home,args,ws,profile){
+ await restoreIdleOwnership();
  if(!idleEnabled||idleBusy(origin)||!await chrome.permissions.contains({origins:[origin+"/*"]}))return null;
- const entry=idleTabs.get(origin),target=idleTargetMap().get(origin);
- if(!entry?.ready||!target||entry.client!==state.clientId||entry.home!==home||target.profile!==profile||entry.targetKey!==idleTargetKey(target)||Date.now()-entry.created>=IDLE_MAX_AGE)return null;
+ const target=idleTargets.find(t=>t.profile===profile&&idleOrigin(t.url)===origin&&idleHome(t.home_url)===home);
+ const pending=idleCreating.get(origin);if(pending)await Promise.race([pending.catch(()=>{}),pause(45000)]);
+ let entry=idleTabs.get(origin);
+ const until=Date.now()+5000;
+ while(entry&&!entry.ready&&target&&entry.targetKey===idleTargetKey(target)&&entry.client===state.clientId&&socket===ws&&idleEnabled&&!idleBusy(origin)&&Date.now()<until){
+   await pause(150);entry=idleTabs.get(origin);
+ }
+
+ if(!entry?.ready||!target||entry.client!==state.clientId||entry.home!==home||target.profile!==profile||entry.targetKey!==idleTargetKey(target)){idleReport("miss",!entry?"no_spare":!entry.ready?"preparing":!target?"ineligible_target":"identity_or_age",profile);return null}
  idleTabs.delete(origin);idleClaims.set(entry.id,entry);
  const epoch=idleEpoch;let success=false;
  try{
@@ -226,9 +296,12 @@ function finishOpening(key,origin){
  if(n)openingOrigins.set(origin,n);else openingOrigins.delete(origin);
  scheduleIdle();
 }
+function isIdleOwned(id,stored=[]){
+ return idleClaims.has(id)||[...idleTabs.values(),...stored].some(e=>e.id===id);
+}
 function applyTTL(value){ttlSeconds=Number.isInteger(value)&&value>=0&&value<=86400?value:0}
 async function touchConversation(key,tab,origin,lease=0){
- if(!key.startsWith("conversation_"))return;
+ if(!key.startsWith("conversation_")||isIdleOwned(tab))return;
  await chrome.storage.session.set({[ttlKey(key)]:{tab,origin,clientId:state.clientId,last:Date.now(),lease:Date.now()+lease}});
 }
 async function expireConversations(){
@@ -236,6 +309,8 @@ async function expireConversations(){
  ttlSweeping=true;
  try{
    const all=await chrome.storage.session.get(null),now=Date.now();
+   const durable=await chrome.storage.local.get(idleStorageKey);
+   const stored=durable[idleStorageKey]||[];
    const tombstones=Object.entries(all).filter(([k,v])=>k.startsWith("expired_conversation_")).sort((a,b)=>b[1]-a[1]);
    const old=tombstones.filter((x,i)=>i>=500||now-x[1]>86400000).map(x=>x[0]);
    if(old.length)await chrome.storage.session.remove(old);
@@ -243,11 +318,11 @@ async function expireConversations(){
    for(const [metaKey,meta] of Object.entries(all)){
      if(!metaKey.startsWith("ttl_meta_conversation_")||meta?.clientId!==state.clientId||now-meta.last<ttlSeconds*1000||now<meta.lease)continue;
      const key=metaKey.slice("ttl_meta_".length),id=meta.tab;
-     if(all[key]!==id||openingKeys.has(key)||studioTabs.has(id)||accountLocks.has(meta.origin)||[...jobs.values()].some(j=>j.tab===id))continue;
+     if(isIdleOwned(id,stored)||all[key]!==id||openingKeys.has(key)||studioTabs.has(id)||accountLocks.has(meta.origin)||[...jobs.values()].some(j=>j.tab===id))continue;
      ttlClosing.add(id);
      try{
        const tab=await chrome.tabs.get(id),fresh=await chrome.storage.session.get([key,metaKey,"studio_"+id]);
-       if(tab.active||tab.audible||tab.pinned||tab.status==="loading"||fresh["studio_"+id]||new URL(tab.url).origin!==meta.origin||fresh[key]!==id||Date.now()-fresh[metaKey]?.last<ttlSeconds*1000||Date.now()<fresh[metaKey]?.lease||openingKeys.has(key)||[...jobs.values()].some(j=>j.tab===id)||!ttlSeconds)continue;
+       if(isIdleOwned(id,stored)||tab.active||tab.audible||tab.pinned||tab.status==="loading"||fresh["studio_"+id]||new URL(tab.url).origin!==meta.origin||fresh[key]!==id||Date.now()-fresh[metaKey]?.last<ttlSeconds*1000||Date.now()<fresh[metaKey]?.lease||openingKeys.has(key)||[...jobs.values()].some(j=>j.tab===id)||!ttlSeconds)continue;
        await chrome.storage.session.set({[expiredKey(key)]:Date.now()});
        try{await chrome.tabs.remove(id)}catch(e){await chrome.storage.session.remove(expiredKey(key));throw e}
        await chrome.storage.session.remove([key,metaKey]);
@@ -329,7 +404,7 @@ async function connect() {
       applyTTL(message.tab_ttl_seconds);
       for(const tab of await chrome.tabs.query({active:true}))previouslyActive.set(tab.windowId,tab.id);
       attempt = 0;
-      report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null,latestVersion:message.extension_version||null});idleSettings(message);
+      idleLastReports.clear();idleLastProbeAt.clear();report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null,latestVersion:message.extension_version||null});idleSettings(message);
       const ping=()=>{if(socket!==ws||ws.readyState!==WebSocket.OPEN)return;if(pingFlight){if(performance.now()-pingFlight.start<30000)return;report("connecting",{pingMs:null,error:"Heartbeat timed out; reconnecting"});ws.close(4000,"Heartbeat timeout");return;}const nonce=crypto.randomUUID();pingFlight={nonce,start:performance.now()};ws.send(JSON.stringify({type:"ping",nonce}))};
       clearInterval(pingTimer);pingTimer=setInterval(ping,5000);ping();
       const heartbeat = async () => {
@@ -348,7 +423,7 @@ async function connect() {
   };
   ws.onclose = async (event) => {
     if (socket !== ws) return;
-    socket = undefined;idleEpoch++;idleEnabled=false;idleTargets=[];scheduleIdle();
+    socket = undefined;idleEpoch++;idleEnabled=false;idleTargets=[];idleRestored=false;
     for(const job of jobs.values()){job.cancelled=true;if(job.tab)chrome.tabs.sendMessage(job.tab,{type:"agent_cancel"}).catch(()=>{});}
     clearInterval(timer);clearInterval(pingTimer);pingFlight=null;
     for(const p of studioPending.values()){clearTimeout(p.timer);p.reject(Error("Server disconnected"))}studioPending.clear();
@@ -500,9 +575,9 @@ async function rpc(ws,m){
     if(new Set([...Object.keys(bindings).filter(k=>k.startsWith("conversation_"+m.profile+"_")),...[...openingKeys].filter(k=>k.startsWith("conversation_"+m.profile+"_"))]).size>20)throw Error("Too many conversation tabs. Close an unused conversation tab first.");
     if([...jobs.values()].some(j=>j.recovering&&j.origin===url.origin))throw Error("Website recovery is in progress");
     const eligibleIdle=!m.args.private&&!m.args.account_profile&&!["private","button","current"].includes(m.args.session?.strategy);
-    if(eligibleIdle){idlePreferred=[url.origin,m.profile]}
+    if(eligibleIdle){await restoreIdleOwnership();idlePreferred=[url.origin,m.profile];await chrome.storage.local.set({wb_idle_preferred:idlePreferred})}
     const spare=eligibleIdle?await takeIdle(url.origin,home.href,m.args,ws,m.profile):null;
-    const tab=spare||await chrome.tabs.create({url:home.href,active:false});
+    const tab=spare||await createManagedTab(home.href);
     if(!spare)await markManagedTab(tab,url.origin);
     const job=allocation;job.tab=tab.id;
     job.managedOpening=true;await managedActivity(job,true);
@@ -527,8 +602,21 @@ async function rpc(ws,m){
       await chrome.storage.session.set({[key]:tab.id,[ttlKey(key)]:{tab:tab.id,origin:url.origin,clientId:state.clientId,last:Date.now(),lease:Date.now()+180000}});
       // Binding and TTL lease are committed. This tab is no longer a spare.
       // Refill immediately, independently of the conversation's generation.
-      if(spare)await finishIdleClaim(tab.id);
+      if(spare){await finishIdleClaim(tab.id);idleReport("allocated","",m.profile);idleReport("replacing","",m.profile)}
       finishOpening(openingKey,openingOrigin);openingKey=null;
+      if(eligibleIdle&&idleEnabled&&(!smartTabLimit||(await chrome.tabs.query({})).length<smartTabLimit)){
+        const refillUntil=Date.now()+45000;
+        while(Date.now()<refillUntil&&idleEnabled&&socket===ws){
+          checkJob(job);
+          if(idleTabs.get(url.origin)?.ready||idleRetry.has(url.origin))break;
+          await maintainIdle();
+          const refill=idleCreating.get(url.origin);
+          if(refill){await Promise.race([refill.catch(()=>{}),pause(Math.max(0,refillUntil-Date.now()))]);break}
+          if(!idleTargetMap().has(url.origin)||!await chrome.permissions.contains({origins:[url.origin+"/*"]}))break;
+          await pause(100);
+        }
+        checkJob(job);
+      }
       reply("rpc_result",{result:{created:true,tab_id:tab.id,idle_reused:!!spare}});
     }catch(e){if(spare){const entry=idleClaims.get(tab.id);if(entry){idleClaims.delete(tab.id);jobs.delete(m.id);await safeDisposeIdle(entry);await persistIdle()}}else{try{const current=await chrome.tabs.get(tab.id);if(!current.active&&!current.audible&&!current.pinned&&!studioTabs.has(tab.id)&&idleOrigin(current.url)===url.origin)await chrome.tabs.remove(tab.id)}catch{}}throw e}
     finally{if(spare)await finishIdleClaim(tab.id)}
@@ -581,7 +669,30 @@ async function rpc(ws,m){
     }
   }
   if(m.command==="workflow"){
-    try{const result=await runWorkflow(job,m.args,reply);reply("rpc_result",{result});return}
+    try{
+      const preset=m.args.reasoning_preset&&String(m.args.action||"").startsWith("reasoning_");
+      const signature=preset?JSON.stringify([m.args.action,m.args.steps,m.args.value]):null;
+      const cacheKey=job.conversationKey||"tab_"+job.tab;
+      const reasonKey="wb_reasoning_"+job.tab;
+      const saved=reasoningApplied.get(job.tab)||(await chrome.storage.session.get(reasonKey))[reasonKey];
+      const verify=m.args.reasoning_verify?.operation==="verify"?m.args.reasoning_verify:null;
+      let verified=false;
+      if(preset&&verify){try{verified=(await agentCall(job,"workflow_probe",{...m.args,step:verify})).matches===true}catch{}}
+      if(preset&&(verified||(!verify&&saved?.signature===signature&&saved.key===cacheKey))){
+        reasoningApplied.set(job.tab,{signature,key:cacheKey});await chrome.storage.session.set({[reasonKey]:{signature,key:cacheKey}});
+        for(let i=0;i<m.args.steps.length;i++)reply("rpc_progress",{phase:"workflow",reasoning:"",stop:false,action:m.args.action,step:i+1,total:m.args.steps.length,operation:m.args.steps[i].operation,status:"skipped"});
+        reply("rpc_result",{result:{status:"completed",steps:m.args.steps.length,cached:true,verified}});return;
+      }
+      if(preset||["activate_model","new_chat","private_chat"].includes(m.args.action)){reasoningApplied.delete(job.tab);await chrome.storage.session.remove(reasonKey)}
+      const result=await runWorkflow(job,m.args,reply);
+      if(preset&&verify){
+        let ok=false;
+        for(let i=0;i<20;i++){checkJob(job);try{if((await agentCall(job,"workflow_probe",{...m.args,step:verify})).matches){ok=true;break}}catch{}await pause(250)}
+        if(!ok)throw Error("Reasoning verification failed after selection; no message sent");
+      }
+      if(preset){reasoningApplied.set(job.tab,{signature,key:cacheKey});await chrome.storage.session.set({[reasonKey]:{signature,key:cacheKey}})}
+      reply("rpc_result",{result});return
+    }
     catch(e){
       if(m.args.allow_recovery&&m.args.fallback?.enabled&&!job.cancelled){
         let snap;try{snap=await agentCall(job,"chat_snapshot",m.args)}catch{}
@@ -750,7 +861,8 @@ async function waitForTab(tabId){
  });
 }
 chrome.tabs.onRemoved.addListener(async id=>{
- void chrome.storage.session.remove(managedTabKey(id)).catch(()=>{});
+ reasoningApplied.delete(id);void chrome.storage.session.remove("wb_reasoning_"+id).catch(()=>{});
+ void chrome.storage.session.remove(managedTabKey(id)).catch(()=>{});void chrome.storage.local.remove(managedTabKey(id)).catch(()=>{});
  releaseIdleUser(id);
  studioTabs.delete(id);frameReady.delete(id);studioOrigins.delete(id);await chrome.storage.session.remove("studio_"+id);
  const bindings=await chrome.storage.session.get(null);
@@ -769,7 +881,7 @@ chrome.tabs.onActivated.addListener(async({tabId,windowId})=>{
 });
 chrome.tabs.onUpdated.addListener((id,change)=>{
  if(change.status==="complete"){const job=[...jobs.values()].find(j=>j.tab===id&&!j.cancelled&&(j.managedOpening||j.conversationKey));if(job)void managedActivity(job,true);}
- if(change.url||change.pinned||change.audible){const entry=[...idleTabs.values(),...idleClaims.values()].find(e=>e.id===id);if(entry&&(change.pinned||change.audible||(change.url&&idleHome(change.url)!==entry.home&&change.url!=="about:blank")))releaseIdleUser(id)}
+ if(change.url||change.pinned||change.audible){const entry=[...idleTabs.values(),...idleClaims.values()].find(e=>e.id===id);if(entry&&(change.pinned||change.audible||(entry.ready&&change.url&&idleHome(change.url)!==(entry.resolvedHome||entry.home)&&change.url!=="about:blank")))releaseIdleUser(id)}
  if(change.url||change.status==="complete")void maintainStudio(id,change);
 });
 async function maintainStudio(id,change){
@@ -832,17 +944,43 @@ async function runChat(job,args,reply){
  reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,stream_source:observerActive?"observer+poll":"poll"});
  const sendStarted=Date.now();
  job.submissionAttempted=true;
- let submittedResult;
+ let submittedResult,clickOutcome="clicked";
  try{submittedResult=await agentCall(job,"chat_submit",args,false)}catch(e){
-   if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message)){
-     // These agent errors are emitted before the click, not after it.
-     if(/message not sent|Send control not found or disabled|Missing locator|Input unavailable/i.test(e.message))job.submissionAttempted=false;
+   if(/message not sent|Send control not found or disabled|Missing locator|Input unavailable/i.test(e.message)){
+     job.submissionAttempted=false;
+     reply("rpc_progress",{phase:"sending",reasoning:"",stop:false,send_status:"not_clicked"});
      throw e;
    }
-   // The click may have navigated the document; never submit a second time.
+   if(!/message port|message channel|Receiving end|frame was removed/i.test(e.message))throw e;
+   clickOutcome="uncertain";
  }
- job.submitted=true;job.submitAt=Date.now();const deadline=job.submitAt+150000;
- reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,elapsed_ms:Date.now()-sendStarted,verification:submittedResult?.verification});
+ reply("rpc_progress",{phase:"sending",reasoning:"",stop:false,send_status:clickOutcome});
+ // A resolved click is not an accepted submission. Check independent DOM evidence.
+ // Never click twice after an uncertain or completed click.
+ const confirmUntil=Date.now()+15000;
+ let evidence="",lastSubmission=null,emptySince=0;
+ while(Date.now()<confirmUntil){
+   checkJob(job);
+   try{
+     const current=await agentCall(job,"submission_state",args);
+     lastSubmission=current;
+     const before=baseline.submission;
+     if(current.generating){evidence="generation";break}
+     if(before&&current.matchingUsers>before.matchingUsers){evidence="new_user_turn";break}
+     if(current.responses>baseline.responses.length){evidence="new_response";break}
+     if(current.composer==="empty"&&before?.composer==="unchanged"&&clickOutcome==="clicked"){
+       if(!emptySince)emptySince=Date.now();
+       if(Date.now()-emptySince>=500){evidence="composer_cleared";break}
+     }else emptySince=0;
+   }catch(e){if(/outside the approved origin|cancelled/i.test(e.message))throw e}
+   await pause(250);
+ }
+ if(!evidence){
+   reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,send_status:"unconfirmed",send_evidence:lastSubmission?.composer||"missing"});
+   throw Error("Send outcome unconfirmed; automatic resubmission blocked. Inspect the allocated tab before retrying.");
+ }
+ job.submitted=true;job.submitAt=Date.now();const deadline=sendStarted+150000;
+ reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,send_status:"confirmed",send_evidence:evidence,elapsed_ms:Date.now()-sendStarted,verification:submittedResult?.verification});
  let last="",changed=Date.now(),sawStop=false,lastError="",reasoning="",progressKey="",lastActivity=job.submitAt;
  const oldReasoning=new Map();for(const r of baseline.reasoning||[])oldReasoning.set(r.text,(oldReasoning.get(r.text)||0)+1);
  const oldCounts=new Map();for(const r of baseline.responses)oldCounts.set(r.text,(oldCounts.get(r.text)||0)+1);
@@ -898,7 +1036,7 @@ async function runChat(job,args,reply){
    const waitMs=explicitDone?1400:exactProbe&&!args.session?.strict_completion&&!args.elements.stop&&!args.elements.completion?1500:quiet;
    if(exactProbe&&!snap.thinking&&!snap.stopNamed&&Date.now()-changed>1500)return last;
    if(last&&!snap.thinking&&!stopping&&(explicitDone||!args.session?.strict_completion)&&Date.now()-changed>waitMs)return last;
-   if(!last&&!snap.thinking&&!stopping&&Date.now()-lastActivity>noResponseMs)throw Error("No new assistant response detected after the inactivity limit. Check whether the site responded and whether the In-chat response locator matches.");
+   if(!last&&!snap.thinking&&!stopping&&Date.now()-lastActivity>noResponseMs)throw Error("No new assistant response detected after the inactivity limit. Check whether the site responded and whether the In-chat response locator matches. (mapped="+(snap.responseCandidates??0)+", assistant_markers="+(snap.assistantMarkers??0)+", readable="+snap.responses.length+", baseline="+baseline.responses.length+")");
    await waitStreamChange(job,observerActive?250:75);
  }
  throw Error("Response did not finish in time. "+(lastError||(args.session?.strict_completion?"Required completion signal was not observed. Check Stop/Completion mapping.":"Check Stop/Completion mapping and response preview.")));
@@ -951,13 +1089,23 @@ async function runWorkflow(job,args,reply=()=>{}){
      if(!changed)throw Error("Action interrupted; click outcome uncertain. No retry performed.");
    }
    await pause(250);
-   const tab=await chrome.tabs.get(job.tab);if(tab.status==="loading")await waitForTab(job.tab);
+   const tab=await chrome.tabs.get(job.tab);
+   if(tab.status==="loading"){
+     if(!args.reasoning_preset){await waitForTab(job.tab);return}
+     const until=Date.now()+25000;
+     while(Date.now()<until){
+       checkJob(job);
+       try{const h=await agentCall(job,"health",args);if(h.elements?.input==="available")return}catch(e){if(/outside the approved origin|cancelled/i.test(e.message))throw e}
+       await pause(250);
+     }
+     throw Error("Reasoning click completed but composer did not become available; outcome uncertain");
+   }
  };
  for(let i=0;i<args.steps.length;i++){
    checkJob(job);const step=args.steps[i],next=args.steps[i+1],previous=args.steps[i-1];
    report(i,"running");
    try{
-     if(args.reasoning_preset&&step.operation==="click"&&next&&["range","choose"].includes(next.operation)){
+     if(args.reasoning_preset&&step.operation==="click"&&next&&["range","choose","click"].includes(next.operation)){
        // The next control is the actual evidence that a menu is open.
        const p=await probe(next);
        if(p.available){report(i,"skipped");continue}
@@ -989,6 +1137,20 @@ async function runWorkflow(job,args,reply=()=>{}){
          if(!p.available)throw e;
          report(i,"retrying");await perform(step);
        }
+     }else if(args.reasoning_preset&&step.operation==="click"&&previous?.operation==="click"){
+       let p=await probe(step);
+       if(p.available&&p.selected){report(i,"skipped");continue}
+       for(let n=0;!p.available&&n<20;n++){checkJob(job);await pause(250);p=await probe(step)}
+       if(!p.available){
+         const trigger=await probe(previous);
+         if(trigger.available&&trigger.expanded==="false"){
+           report(i,"retrying");await perform(previous);
+           for(let n=0;n<20;n++){checkJob(job);p=await probe(step);if(p.available)break;await pause(250)}
+         }
+       }
+       if(!p.available)throw Error("Reasoning option unavailable before click; verify recorded Home/In-chat locator");
+       if(p.selected){report(i,"skipped");continue}
+       await perform(step);
      }else await perform(step);
      report(i,"done");
    }catch(e){
