@@ -386,6 +386,20 @@
    if(["input","send"].includes(loc.role)&&loc.selectors.some(s=>/^[a-z][a-z0-9-]*\[(?:data-testid|data-test|aria-label)=/i.test(s)))return 'any';
    return observed;
  }
+ function submissionState(args){
+   const snap=snapshot(args);
+   const canonical=v=>normalizedComposer(v).normalize("NFC").replace(/[\u200B\uFEFF]/g,"").replace(/\s+/gu," ").trim();
+   const expected=canonical(args.prompt);
+   let composer="missing";
+   try{
+     const input=find(args.elements.input),values=composerValues(input).map(canonical);
+     composer=values.includes(expected)?"unchanged":values.every(v=>!v)?"empty":"changed";
+   }catch{}
+   const users=[...document.querySelectorAll('[data-message-author-role="user"],[data-author-role="user"],[data-role="user"],[data-testid="user-message"]')].filter(e=>visible(e)&&!e.closest('[data-webbridge-ui]')&&!e.querySelector('textarea,[contenteditable=true]'));
+   const roots=users.filter(e=>!users.some(x=>x!==e&&x.contains(e)));
+   const matchingUsers=roots.filter(e=>canonical(e.innerText||e.textContent||"")===expected).length;
+   return {doc:snap.doc,composer,matchingUsers,users:roots.length,generating:!!(snap.stop||snap.thinking),responses:snap.responses.length};
+ }
  function snapshot(args){
    context=phaseFor(args);
    let matches=[];const loc=args.elements.response;
@@ -431,7 +445,7 @@
    let complete=null;try{const e=find(args.elements.completion);if(!ids.has(e))ids.set(e,++seq);complete=String(ids.get(e))}catch{}
    const stop=stopControl(args);
    if(stop&&!ids.has(stop))ids.set(stop,++seq);
-   return {doc:docId,phase:context,responses,selectorStates,reasoning:reasoningRows.slice(-100),thinking:observed.at(-1)?.pending===true,stop:stop?String(ids.get(stop)):null,stopNamed:!!stop&&/(?:\bstop\b|توقف|قطع پاسخ)/iu.test([stop.getAttribute("data-testid"),stop.getAttribute("aria-label"),stop.getAttribute("title"),stop.innerText].filter(Boolean).join(" ")),complete,url:location.href};
+   return {doc:docId,phase:context,responses,selectorStates,reasoning:reasoningRows.slice(-100),thinking:observed.at(-1)?.pending===true,assistantMarkers:semantic.length,responseCandidates:matches.length,stop:stop?String(ids.get(stop)):null,stopNamed:!!stop&&/(?:\bstop\b|توقف|قطع پاسخ)/iu.test([stop.getAttribute("data-testid"),stop.getAttribute("aria-label"),stop.getAttribute("title"),stop.innerText].filter(Boolean).join(" ")),complete,url:location.href};
  } 
  function sendTarget(args){
    const loc=args.elements?.send;if(!loc)throw Error("Missing locator");
@@ -638,7 +652,7 @@
    await sleep(150);
    context=phaseFor(args);current=find(args.elements.input);
    const verification=await composerCheck(current,args.prompt);
-   return {...baseline,verification,insert_method:insertMethod,prepare_ms:Math.round(performance.now()-started),snapshot_ms:snapshotMs,paste_ms:Math.round(performance.now()-pasteStart)};
+   return {...baseline,submission:submissionState(args),verification,insert_method:insertMethod,prepare_ms:Math.round(performance.now()-started),snapshot_ms:snapshotMs,paste_ms:Math.round(performance.now()-pasteStart)};
  }
  function isStopState(e,args){
    if(stopIdentity(e)||e.matches(".is-generating,[data-state=generating]"))return true;
@@ -665,8 +679,10 @@
        if(!input.isConnected||!e.isConnected||sendTarget(args)!==e||find(args.elements.input)!==input)throw Error("Composer or Send control changed during verification; message not sent");
        if(stopControl(args))throw Error("Website is still generating; message not sent");
        await composerCheck(input,args.prompt);
+       // Hashing is asynchronous. Recheck the exact target and composer after it.
+       if(!input.isConnected||!e.isConnected||sendTarget(args)!==e||find(args.elements.input)!==input||e.disabled||e.getAttribute("aria-disabled")==="true"||isStopState(e,args)||stopControl(args))throw Error("Composer or Send control changed during verification; message not sent");
        e.click();
-       return {submitted:true,verification};
+       return {clicked:true,verification};
      }
      await sleep(100);
    }
@@ -820,7 +836,7 @@
    try{
      const e=workflowTarget(step,args);
      if(!safe(e)||!visible(e))return {available:false};
-     return {available:true,expanded:e.getAttribute("aria-expanded"),
+     return {available:true,expanded:e.getAttribute("aria-expanded"),selected:e.getAttribute("aria-checked")==="true"||e.getAttribute("aria-selected")==="true"||e.getAttribute("aria-pressed")==="true"||e.getAttribute("data-state")==="checked",
        matches:step.operation==="range"?sliderValue(e)!==null&&Number(sliderValue(e))===Number(step.fixed_value):
          step.operation==="choose"?e.matches("select")&&e.value===step.fixed_value:
          step.operation==="verify"?valueOf(e,step.check)===step.fixed_value:false};
@@ -912,7 +928,28 @@
    const elements={};for(const [role,locator] of Object.entries(args.elements||{})){
      try{find(locator,role==="response");elements[role]="available"}catch(e){elements[role]=e.message}
    }
-   return {status:Object.values(elements).every(v=>v==="available")?"ready":"degraded",elements,origin:location.origin};
+   const suggestions={};
+   if(args.suggest===true)for(const [role,loc] of Object.entries(args.elements||{})){
+     if(elements[role]==="available"||(!actionRoles.includes(role)&&role!=="input"&&role!=="response"))continue;
+     try{
+       let candidate;
+       if(role==="response"){
+         const candidates=[...document.querySelectorAll('[data-message-author-role="assistant"],[data-author-role="assistant"],[data-role="assistant"]')].filter(e=>roleMatch(e,"response"));
+         if(candidates.length!==1)continue;candidate=candidates[0];
+       }else{
+         if(actionRoles.includes(role)&&!loc.signature)continue;
+         candidate=find({...loc,detection:"adaptive"});
+       }
+       if(!safe(candidate)||!roleMatch(candidate,role,false))continue;
+       const hint=selectors(candidate,role,false);
+       hint.selectors=hint.selectors.filter(s=>/^[a-z][a-z0-9-]*\[(?:data-testid|data-test|aria-label|title|name|data-message-author-role|data-author-role|data-role)="[^"]+"\]$/i.test(s));
+       if(!hint.selectors.length)continue;
+       const exact=find({...hint,phase:context,detection:"strict",hints:[]});
+       if(exact===candidate)suggestions[role]={selectors:hint.selectors,tag:hint.tag,phase:context,validated:true};
+     }catch{}
+   }
+   const session_status=args.session_probe===true?(elements.input!=="available"&&[...document.querySelectorAll('input[type=password],input[autocomplete=current-password]')].some(visible)?"possible_login_required":"unknown"):undefined;
+   return {status:Object.values(elements).every(v=>v==="available")?"ready":"degraded",elements,origin:location.origin,...(args.suggest===true?{suggestions}:{}),...(session_status?{session_status}:{})};
  }
  globalThis.__wbTools={capture,testLocator,record,workflow,health,busy:()=>!!cancel,cancel:()=>cancel?.()};
  chrome.runtime.onMessage.addListener((m,s,reply)=>{
@@ -946,7 +983,7 @@
    context=m.args?.session?phaseFor(m.args):'any';
    if(cancel&&m.command!=='chat_snapshot'){reply({error:'Tab is busy'});return}
    if(m.command==='stream_watch_start'||m.command==='stream_watch_stop'){try{reply({result:m.command==='stream_watch_start'?startLiveWatch(m.args):(stopLiveWatch(m.args.watch_id),{watching:false})})}catch(e){reply({error:e.message})}return}
-   const task=(m.command==='chat_ready'||m.command==='idle_ready')?Promise.resolve((()=>{const snap=snapshot(m.args);let ready=false;try{const input=find(m.args.elements.input);ready=!input.disabled&&!input.readOnly&&!snap.stop&&!snap.thinking&&snap.responses.length===0&&(m.command!=="idle_ready"||(phaseFor(m.args)==="home"&&composerValues(input).every(v=>!normalizedComposer(v))&&(!m.args.elements.private_indicator||health(m.args).elements.private_indicator!=="available")))}catch{}return {ready}})()):m.command==='chat_prepare'?prepare(m.args):m.command==='chat_submit'?submit(m.args):m.command==='chat_snapshot'?Promise.resolve(snapshot(m.args)):m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow_probe'?Promise.resolve(workflowProbe(m.args)):m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));
+   const task=(m.command==='chat_ready'||m.command==='idle_ready')?Promise.resolve((()=>{const snap=snapshot(m.args);let reason="";try{const input=find(m.args.elements.input);if(input.disabled||input.readOnly)reason="input_disabled";else if(snap.stop||snap.thinking)reason="generation_active";else if(snap.responses.length)reason="existing_response";else if(m.command==="idle_ready"){if(phaseFor(m.args)!=="home")reason="not_home";else if(m.args.elements.private_indicator&&health(m.args).elements.private_indicator==="available")reason="private_active"}}catch{reason="input_missing"}return {ready:!reason,reason}})()):m.command==='chat_prepare'?prepare(m.args):m.command==='chat_submit'?submit(m.args):m.command==='submission_state'?Promise.resolve(submissionState(m.args)):m.command==='chat_snapshot'?Promise.resolve(snapshot(m.args)):m.command==='capture'?capture(m.args.role):m.command==='chat'?chat(m.args,m.id):m.command==='record'?record():m.command==='workflow_probe'?Promise.resolve(workflowProbe(m.args)):m.command==='workflow'?workflow(m.args):m.command==='health'?Promise.resolve(health(m.args)):Promise.reject(Error('Unsupported command'));
    task.then(result=>reply({result}),e=>reply({error:e.message}));return true;
  });
 })();

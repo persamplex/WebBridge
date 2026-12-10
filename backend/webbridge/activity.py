@@ -29,7 +29,7 @@ class Activity:
     def phase(self,p):
         phase=p.get("phase")
         phases={
-          "queued":("Waiting for an available model…","در انتظار آزاد شدن مدل…"),
+          "queued":("Waiting for an available conversation slot…","در انتظار آزاد شدن ظرفیت گفتگو…"),
           "preparing":("Preparing the conversation…","در حال آماده‌سازی گفتگو…"),
           "waiting":("Waiting for the model’s response…","در انتظار پاسخ مدل…"),
           "compacting_context":("Fitting conversation to the model’s context limit…","در حال تنظیم حجم تاریخچه متناسب با ظرفیت مدل…"),

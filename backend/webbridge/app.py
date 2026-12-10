@@ -40,16 +40,21 @@ def create_app(settings: Settings | None = None):
 
     @asynccontextmanager
     async def lifespan(app):
+        await bridge.smart.load()
         # A process restart cannot resume a website submission. Clear stale validation locks.
         for model in await bridge.models():
             if model.get("status")=="validating":
                 model["status"]="error";model.pop("validation_stage",None)
                 model.setdefault("validation",[]).append({"expected":"Interrupted","passed":False,"error":"Server restarted. Check the website before running validation again."})
                 await bridge.save(model)
-        yield
-        for client_id in list(registry.items):
-            await registry.close(client_id, 1001)
-        await engine.dispose()
+        monitor=asyncio.create_task(bridge.smart.monitor(drain))
+        try:yield
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor,return_exceptions=True)
+            for client_id in list(registry.items):
+                await registry.close(client_id, 1001)
+            await engine.dispose()
 
     app = FastAPI(title="WebBridge", version="0.1.0", lifespan=lifespan)
     from .maintenance import Drain, DrainMiddleware
@@ -192,11 +197,28 @@ def create_app(settings: Settings | None = None):
         enabled=idle_enabled() and not drain.draining
         from .idle import idle_targets
         targets=idle_targets(await bridge.models(),client_id) if enabled else []
-        return {"idle_page":enabled,"idle_targets":targets}
+        cfg=bridge.smart.config
+        if enabled and cfg.adaptive_idle:
+            live=registry.items.get(client_id)
+            budget=min(cfg.idle_target_limit,cfg.browser_tab_limit) if cfg.resource_manager else cfg.idle_target_limit
+            # Rank real demand using measured execution samples, preserve one target per origin.
+            model_names={m["profile"]:m["name"] for m in await bridge.models()}
+            clock=asyncio.get_running_loop().time()
+            def demand(t):
+                name=model_names.get(t["profile"],"")
+                return sum(1 for model,events in bridge.smart.demand.items() if model==name or model.startswith(name+"/") for ts in events if clock-ts<900)
+            targets=sorted(targets,key=lambda t:(-demand(t),t["profile"]))
+            chosen=[]; origins=set()
+            for target in targets:
+                origin=urlsplit(target["url"]).netloc
+                if origin not in origins and len(chosen)<budget:chosen.append(target);origins.add(origin)
+            targets=chosen
+        return {"idle_page":enabled,"idle_targets":targets,"smart_tab_limit":cfg.browser_tab_limit if cfg.resource_manager else 0}
     async def broadcast_idle():
         for client_id,connection in list(registry.items.items()):
             try:await connection.socket.send_json({"type":"idle_settings",**await idle_config(client_id)})
             except (RuntimeError,OSError):pass
+    bridge.smart.on_config_change=broadcast_idle
     @app.get("/api/settings/idle-page",dependencies=[Depends(admin)])
     async def get_idle_page():
         return {"enabled":idle_enabled()}
@@ -259,6 +281,7 @@ def create_app(settings: Settings | None = None):
                 registry.items[client_id] = connection
                 await ws.send_json({"type": "auth_ok", "client_id": client_id, "client_name": client.name, "heartbeat_interval": 15,"tab_ttl_seconds":client.tab_ttl_seconds,"extension_version":extension_version,**await idle_config(client_id)})
             log.info("browser_connected client_id=%s", client_id)
+            idle_event_times=[]
             while True:
                 raw = await asyncio.wait_for(ws.receive_json(), 45)
                 if isinstance(raw,dict) and raw.get("type") in {"rpc_result","rpc_delta","rpc_error","rpc_progress"}:
@@ -277,6 +300,17 @@ def create_app(settings: Settings | None = None):
                     continue
                 if isinstance(raw,dict) and raw.get("type")=="tab_expired":
                     await bridge.event("conversation.expired",detail="Idle managed tab closed by browser "+client_id[:8])
+                    continue
+                if isinstance(raw,dict) and raw.get("type")=="idle_status":
+                    stage=raw.get("stage"); reason=raw.get("reason"); profile=raw.get("profile")
+                    stages={"creating","loading","preparing","ready","allocated","replacing","waiting","disabled","failed","miss"}
+                    reasons={"","restored","maintenance_error","permission_busy_or_backoff","no_eligible_target","loading","composer_not_ready","home_url_mismatch","tab_ineligible","agent_unavailable","create_or_storage_error","no_spare","preparing","ineligible_target","identity_or_age","input_missing","input_disabled","generation_active","existing_response","not_home","draft_present","private_active"}
+                    now_event=asyncio.get_running_loop().time()
+                    idle_event_times=[t for t in idle_event_times if now_event-t<60]
+                    if len(idle_event_times)<40 and isinstance(stage,str) and stage in stages and isinstance(reason,str) and reason in reasons:
+                        idle_event_times.append(now_event)
+                        model=next((m["name"] for m in await bridge.models() if m.get("client_id")==client_id and m.get("profile")==profile),None)
+                        await bridge.event("idle."+stage,model,detail=f"browser={client_id[:8]} · reason={reason or 'ok'}")
                     continue
                 msg = Heartbeat.model_validate(raw)
                 connection.last_heartbeat = utcnow()

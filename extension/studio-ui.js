@@ -329,6 +329,17 @@
     if(steps)box.append(btn(t("Test preset"),()=>run(t("Replaying action…"),async()=>{
       await tools.workflow({steps,value:"",reasoning_preset:true});note(t("Preset replay completed. Check the selected mode on the website."));
     })));
+    const confirmation=model.workflows?.[name+"_confirm"]?.[0];
+    box.append(el("span","sub",confirmation?t("Confirmation captured"):t("Optional confirmation")));
+    const expectedInput=el("input");expectedInput.placeholder=t("Exact text of the active reasoning indicator");expectedInput.value=confirmation?.fixed_value||"";box.append(expectedInput);
+    box.append(btn(t("Capture active reasoning indicator"),()=>run(t("Capture alternative element…"),async()=>{
+      const locator=await tools.capture("condition",true);
+      const expected=expectedInput.value.trim();
+      if(!expected)throw Error(t("Enter the exact indicator text before capturing"));
+      locator.role="condition";
+      model=await send("workflow",{name:model.name,version:model.version,action:name+"_confirm",steps:[{operation:"verify",target:locator,check:"text",fixed_value:expected.trim()}]});
+      note(t("Reasoning confirmation saved"));
+    })));
     presets.append(box);
   }
   workflow.append(presets,el("p","sub",t("API parameter: reasoning_effort")),el("code","preset-code",'{"reasoning_effort":"high"}'));
