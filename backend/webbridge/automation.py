@@ -78,6 +78,8 @@ class RecordedStep(BaseModel):
     operation: str = Field(pattern=r"^(click|fill|key|select|scroll|range|choose|verify)$")
     target: Locator
     value_from: str | None = None
+    click_x: float | None = Field(default=None,ge=0,le=1,allow_inf_nan=False)
+    click_y: float | None = Field(default=None,ge=0,le=1,allow_inf_nan=False)
     key: str | None = None
     direction: int | None = None
     fixed_value: str | None = Field(default=None,max_length=300)
@@ -85,6 +87,9 @@ class RecordedStep(BaseModel):
 
     def clean(self):
         item={"operation":self.operation,"target":self.target.model_dump()}
+        if self.click_x is not None or self.click_y is not None:
+            if self.operation!="click" or self.click_x is None or self.click_y is None:raise ValueError("Invalid recorded click point")
+            item.update(click_x=self.click_x,click_y=self.click_y)
         if self.operation in {"fill","select"}:item["value_from"]="value"
         if self.operation in {"range","choose","verify"}:
             if self.fixed_value is None:raise ValueError("Missing recorded control value")
@@ -222,6 +227,7 @@ class ChatOptions(BaseModel):
     history_mode: str = Field(default="transcript",pattern=r"^(transcript|append)$")
     stream_mode: str = Field(default="auto",pattern=r"^(auto|live|buffered)$")
     include_reasoning: bool = False
+    activity_summaries: bool | None = None
     actions: dict[str,str] = Field(default_factory=dict,max_length=20)
 
 class ChatInput(BaseModel):
@@ -313,6 +319,7 @@ class Bridge:
             phase=msg.get("phase")
             if isinstance(reasoning,str) and len(reasoning)<=100000 and phase in {"thinking","responding","generating","waiting","recovering","sending","workflow","preparing_input","input_ready"}:
                 progress={"reasoning":reasoning,"phase":phase,"stop":msg.get("stop") is True}
+                if msg.get("stream_source") in ("observer+poll","poll"):progress["stream_source"]=msg["stream_source"]
                 if msg.get("insert_method") in ("native_value","editor_transaction","document_replace"):progress["insert_method"]=msg["insert_method"]
                 if isinstance(msg.get("verification"),dict):
                     diagnostic=json.dumps(msg["verification"],ensure_ascii=True)
@@ -363,6 +370,8 @@ class Bridge:
                         if on_delta: await on_delta(data)
                         continue
                     if kind=="progress":
+                        if data.get("stream_source"):
+                            await self.event("chat.stream_source",model["name"],rid,data["stream_source"])
                         if "verification" in data:
                             await self.event("chat.input_verification."+data["phase"],model["name"],rid,data["verification"])
                         if data.get("phase")=="input_ready":
@@ -718,7 +727,7 @@ class Bridge:
         @app.get("/v1/models")
         async def api_models(scope=Depends(self.api_access)):
             from .providers import visible_models
-            return {"object":"list","data":[{"id":model_id,"object":"model","owned_by":"webbridge","webbridge":{"reasoning_efforts":[n.removeprefix("reasoning_") for n,steps in m.get("workflows",{}).items() if n.startswith("reasoning_") and steps and steps[-1].get("operation") in {"range","choose","verify"}]}} for m in await self.models() for model_id in visible_models(m,scope)]}
+            return {"object":"list","data":[{"id":model_id,"object":"model","owned_by":"webbridge","webbridge":{"reasoning_efforts":[n.removeprefix("reasoning_") for n,steps in m.get("workflows",{}).items() if n.startswith("reasoning_") and steps]}} for m in await self.models() for model_id in visible_models(m,scope)]}
 
         @app.post("/v1/chat/completions")
         async def chat(payload:ChatInput,request:Request,scope=Depends(self.api_access)):
@@ -789,6 +798,9 @@ class Bridge:
             else:
                 previous=self.conversation_history.get((namespace,mode,history_hash(payload.messages[:-1]))) if len(payload.messages)>1 else None
                 conversation=previous if isinstance(previous,str) else str(uuid4())
+            if config.get("fresh_each_request"):
+                if payload.webbridge.history_mode=="append":raise HTTPException(422,"Fresh session requires full transcript history")
+                conversation=str(uuid4())
             prompt=payload.messages[-1]["content"]
             from .opencode_compat import eligible
             compat_active=agent_mode["compatibility"] and eligible(protocol)
@@ -800,6 +812,10 @@ class Bridge:
             rid="chatcmpl-"+uuid4().hex
             created=int(datetime.now(timezone.utc).timestamp())
             include_reasoning=playground or payload.webbridge.include_reasoning
+            from .activity import Activity
+            activity_enabled=payload.webbridge.activity_summaries if payload.webbridge.activity_summaries is not None else agent_mode["activity_summaries"]
+            activity=Activity(payload.messages)
+
             async def execute(on_delta=None,on_progress=None,get_published=None):
                 queued=time.monotonic()
                 if self.locks[m["name"]].locked() and on_progress:await on_progress({"phase":"queued","reasoning":"","stop":False})
@@ -815,8 +831,8 @@ class Bridge:
                     if payload.reasoning_effort is not None:
                         action="reasoning_"+payload.reasoning_effort
                         steps=workflows.get(action)
-                        if not steps or steps[-1].get("operation") not in {"range","choose","verify"}:
-                            raise HTTPException(422,"Record and verify the requested reasoning preset in Studio first: "+action)
+                        if not steps:
+                            raise HTTPException(422,"Record the requested reasoning preset in Studio first: "+action)
                         if any(name.startswith("reasoning_") for name in requested):
                             raise HTTPException(422,"Use reasoning_effort or a reasoning action, not both")
                         requested[action]=""
@@ -825,23 +841,22 @@ class Bridge:
                         steps=workflows.get(action)
                         if not steps and action=="new_chat" and "new_chat" in latest["elements"]:steps=[{"operation":"click","target":latest["elements"]["new_chat"]}]
                         if not steps or len(value)>5000:raise HTTPException(422,"Unknown or invalid model action: "+action)
-                        if action.startswith("reasoning_") and steps[-1].get("operation") not in {"range","choose","verify"}:
-                            raise HTTPException(422,"Reasoning preset has no final verification: "+action)
                         prepared.append((steps,value,action))
                     # A new conversation owns a separate browser tab. Initialize only once.
                     if on_progress:await on_progress({"phase":"preparing","reasoning":"","stop":False})
-                    opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"rebuild_expired":len(payload.messages)>1 and payload.webbridge.history_mode!="append","home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=55)
+                    opened=await self.rpc(latest,"conversation_open",{"conversation":conversation,"private":private,"account_profile":bool(latest.get("account_profile")),"rebuild_expired":len(payload.messages)>1 and payload.webbridge.history_mode!="append","home_url":config.get("home_url") or website_origin(latest["url"])+"/","workflows":workflows},timeout=55)
                     if not opened or not isinstance(opened.get("created"),bool):raise HTTPException(502,"Browser extension must be updated for conversation tabs")
+                    if opened["created"]:await self.event("conversation.opened",m["name"],rid,"idle_reused="+str(bool(opened.get("idle_reused"))).lower())
                     message=prompt
-                    if opened["created"] and len(payload.messages)>1 and payload.webbridge.history_mode!="append" and not protocol_context:
-                        message="Conversation supplied by the API client:\n\n"+"\n\n".join(f"{msg['role'].upper()}: {msg['content']}" for msg in payload.messages)
+                    if payload.webbridge.history_mode!="append" and not protocol_context:
+                        message=jb.transcript_prompt(payload.messages)
                     if protocol_context:
                         # Keep exact caller tool-result IDs and definitions; never forward credentials.
                         prefix_key=(namespace,mode,conversation)
                         previous=self.conversation_prefixes.get(prefix_key)
                         messages=payload.messages
                         continuation=False
-                        if not opened["created"] and previous and previous[0]<len(messages) and history_hash(messages[:previous[0]])==previous[1]:
+                        if payload.webbridge.history_mode=="append" and not opened["created"] and previous and previous[0]<len(messages) and history_hash(messages[:previous[0]])==previous[1]:
                             suffix=messages[previous[0]:]
                             if all(x["role"] in ("user","tool") for x in suffix):
                                 messages=suffix;continuation=True
@@ -852,6 +867,7 @@ class Bridge:
                         if compat_active:
                             original_size=len(message)
                             packed,compact=optimize(messages,protocol)
+                            if payload.webbridge.history_mode!="append":packed=messages
                             reuse=bool(continuation and len(previous)>4 and previous[2]==catalog_hash and previous[3] and previous[4]<3)
                             if reuse:
                                 compact["reuse_catalog"]=True
@@ -876,17 +892,38 @@ class Bridge:
                         await self.event("chat.prompt_prepared",m["name"],rid,f"chars={len(message)} · turns={len(messages)} · continuation={continuation}")
                         if len(message)>200000:raise HTTPException(422,"Structured request exceeds browser prompt budget")
                     if agent_mode["enabled"] and not protocol_context:
-                        if opened["created"] and len(payload.messages)>1 and payload.webbridge.history_mode!="append":
-                            message+="\n\nAnswer the final USER message above now."
+                        if payload.webbridge.history_mode!="append":
+                            pass  # Full transcript already contains the agent instructions and current task.
                         else:
                             message="Follow these orchestration instructions: "+DEFAULT_INSTRUCTIONS+"\n"+agent_mode["instructions"]+"\n\nCURRENT USER REQUEST (answer this now):\n"+message
+                    from .context_manager import compact as pack_context, choose_budget, ContextOverflow, requested_tools, size as context_size
+                    context_budget=choose_budget(agent_mode,payload.model,provider)
+                    context_report=None
+                    context_source=payload.messages
+                    initial_message=message
+                    hydrated=set()
+                    hydration_count=0
+                    if context_budget:
+                        try:
+                            message,context_report=pack_context(context_source,protocol if protocol_context else None,context_budget,message)
+                        except ContextOverflow as e:
+                            await self.event("chat.context_overflow",m["name"],rid,str(e))
+                            raise HTTPException(422,str(e)) from e
+                        await self.event("chat.context_budget",m["name"],rid,jb.dumps(context_report))
+                        if context_report["mode"]=="compact" and on_progress:
+                            await on_progress({"phase":"compacting_context","reasoning":"","stop":False})
+                    if payload.webbridge.history_mode!="append":
+                        await self.event("chat.context_layout",m["name"],rid,
+                            f"layout=task_user_history_tools_system · current_offset={message.find('CURRENT TASK')} · user_history_offset={message.find('PREVIOUS USER MESSAGES')} · system_offset={message.find('SYSTEM AND DEVELOPER INSTRUCTIONS')} · chars={len(message)}")
+                    await self.event("chat.history_forwarded",m["name"],rid,f"mode={payload.webbridge.history_mode} · supplied_turns={len(payload.messages)} · forwarded_turns={len(context_source)-context_report['omitted_turns'] if context_report and context_report['mode']=='compact' else len(messages) if protocol_context else len(payload.messages) if payload.webbridge.history_mode!='append' else 1} · prompt_chars={len(message)}")
+                    if len(message)>200000:raise HTTPException(422,"Conversation exceeds browser prompt budget; shorten the supplied history or use a destination with a larger context.")
                     for steps,value,action in prepared:
                         await self.rpc(latest,"workflow",{"conversation":conversation,"steps":steps,"value":value,"action":action,"reasoning_preset":action.startswith("reasoning_"),"allow_recovery":True},timeout=120,on_progress=on_progress)
-                    if variant:
+                    if variant and variant["steps"]:
                         await self.rpc(latest,"workflow",{"conversation":conversation,"steps":variant["steps"],"value":"","action":"activate_model","reasoning_preset":True,"allow_recovery":False},timeout=120,on_progress=on_progress)
                     if on_progress:await on_progress({"phase":"preparing_message","reasoning":"","stop":False})
                     async def ask(text,delta=None,progress=None):
-                        return await self.rpc(latest,"chat",{"conversation":conversation,"elements":latest["elements"],"prompt":text,"include_reasoning":include_reasoning,"allow_recovery":not bool(variant)},on_delta=delta,on_progress=progress,timeout=160 if (latest.get("recovery") or {}).get("enabled") or (latest.get("fallback") or {}).get("enabled") else 100)
+                        return await self.rpc(latest,"chat",{"conversation":conversation,"elements":latest["elements"],"prompt":text,"include_reasoning":include_reasoning,"allow_recovery":not bool(variant)},on_delta=delta,on_progress=progress,timeout=220 if (latest.get("recovery") or {}).get("enabled") or (latest.get("fallback") or {}).get("enabled") else 180)
                     stream_stats={"snapshots":0,"max_raw":0,"max_content":0,"mode":"none","attempt":0}
                     sent_prompt=message
                     async def structured_delta(snapshot):
@@ -910,12 +947,33 @@ class Bridge:
                         if (agent_mode["enabled"] or compat_active) and not agent_mode["auto_repair"]:repair_limit=0
                         for attempt in range(repair_limit+1):
                             try:
+                                while context_report and context_report["mode"]=="compact":
+                                    requested_context=requested_tools(answer,protocol)
+                                    if requested_context is None:break
+                                    if get_published and get_published():raise jb.ProtocolError("Context request cannot follow published content")
+                                    if hydration_count>=2 or set(requested_context)<=set(context_report["available_tools"]):
+                                        raise jb.ProtocolError("Context definition request repeated or limit reached; answer using available definitions")
+                                    hydrated.update(requested_context)
+                                    hydration_count+=1
+                                    message,context_report=pack_context(context_source,protocol,context_budget,initial_message,required_tools=hydrated)
+                                    await self.event("chat.context_hydrate",m["name"],rid,jb.dumps({"attempt":hydration_count,"requested":requested_context,"report":context_report}))
+                                    if on_progress:await on_progress({"phase":"loading_tool_schema","reasoning":"","stop":False})
+                                    sent_prompt=message
+                                    answer=await ask(message,structured_delta if on_delta else None,on_progress)
                                 result,source=jb.normalize_answer(answer,protocol)
+                                if context_report and context_report["mode"]=="compact":
+                                    missing={c["function"]["name"] for c in result.get("tool_calls",[])}-set(context_report["available_tools"])
+                                    if missing:
+                                        hydrated.update(missing)
+                                        raise jb.ProtocolError("Tool "+sorted(missing)[0]+" definition was deferred; reload its full schema before proposing a call")
                                 published=get_published() if get_published else ""
                                 if published and not (result.get("content") or "").startswith(published):
                                     raise jb.ProtocolError("Response changed already-streamed content; preserve the exact prefix")
                                 await self.event("json_bridge."+("accepted" if not attempt else "repaired"),m["name"],rid,source+f" · attempt={attempt}")
                                 break
+                            except ContextOverflow as e:
+                                await self.event("chat.context_overflow",m["name"],rid,str(e))
+                                raise HTTPException(422,str(e)) from e
                             except (jb.ProtocolError,RecursionError) as e:
                                 await self.event("json_bridge.rejected",m["name"],rid,f"attempt={attempt} · {str(e)[:160]} · answer_chars={len(answer)}")
                                 if attempt>=repair_limit:
@@ -923,6 +981,16 @@ class Bridge:
                                     raise HTTPException(502,"Structured response could not be repaired: "+str(e)[:160])
                                 published=get_published() if get_published else ""
                                 correction=jb.corrective_prompt(protocol,str(e)[:160],agent_mode["repair_instructions"],attempt+1,published,answer) if managed_repair else jb.repair_prompt(protocol,str(e)[:160])
+                                if context_budget and (context_report and context_report["mode"]=="compact" or context_size(correction)>context_budget):
+                                    if str(e).startswith("Tool "):
+                                        tool_name=str(e).split(" ",2)[1]
+                                        if tool_name in protocol["definitions"]:hydrated.add(tool_name)
+                                    try:
+                                        correction,context_report=pack_context(context_source,protocol,context_budget,initial_message,required_tools=hydrated,repair_reason=str(e)[:160],published=published,repair_instructions=agent_mode["repair_instructions"] if managed_repair else None)
+                                    except ContextOverflow as overflow:
+                                        await self.event("chat.context_overflow",m["name"],rid,str(overflow))
+                                        raise HTTPException(422,str(overflow)) from overflow
+                                    await self.event("chat.context_repair_budget",m["name"],rid,jb.dumps(context_report))
                                 await self.event("json_bridge.repair",m["name"],rid,f"attempt={attempt+1}/{repair_limit} · chars={len(correction)} · reason={str(e)[:160]}")
                                 if on_progress:await on_progress({"phase":"repairing","reasoning":"","stop":False})
                                 stream_stats["attempt"]=attempt+1
@@ -947,12 +1015,16 @@ class Bridge:
                     return result
             if not payload.stream:
                 reasoning=""
+                summaries=[activity.incoming(payload.messages)] if activity_enabled else []
                 async def observe(progress):
                     nonlocal reasoning
                     reasoning=progress["reasoning"] or reasoning
+                    if activity_enabled:summaries.append(activity.phase(progress))
                 result=await execute(on_progress=observe)
                 finish=result.pop("finish_reason")
-                if include_reasoning and reasoning:result["reasoning_content"]=reasoning
+                if activity_enabled:summaries.append(activity.calls(result.get("tool_calls",[])))
+                combined="".join(summaries)+(reasoning if include_reasoning else "")
+                if combined:result["reasoning_content"]=combined
                 return {"id":rid,"object":"chat.completion","created":created,"model":payload.model if variant_id else m["name"],"choices":[{"index":0,"message":result,"finish_reason":finish}]}
             # Live append-only deltas are the default, including reasoning presets.
             # Explicit buffered mode remains available for clients that request it.
@@ -970,7 +1042,7 @@ class Bridge:
                     if protocol_context:
                         if buffered:return
                         mode,snapshot=s
-                        structured_live.stability=0 if mode=="json_content" else 8
+                        structured_live.stability=16 if mode=="json_content" else 32
                         part=structured_live.update(snapshot)
                         if part:
                             await q.put(("structured_part",part))
@@ -1001,6 +1073,9 @@ class Bridge:
                     return "data: "+json.dumps({"id":rid,"object":"chat.completion.chunk","created":created,"model":payload.model if variant_id else m["name"],"choices":[{"index":0,"delta":d,"finish_reason":finish}]})+"\n\n"
                 try:
                     yield chunk()
+                    if activity_enabled and not buffered:
+                        line=activity.incoming(payload.messages)
+                        if line:yield chunk(reason=line)
                     while True:
                         try: kind,value=await asyncio.wait_for(q.get(),15)
                         except TimeoutError:
@@ -1017,7 +1092,12 @@ class Bridge:
                             yield chunk(value)
                             continue
                         if kind=="progress":
+                            if not playground and not buffered:
+                                yield ": webbridge phase="+str(value.get("phase","waiting"))+"\n\n"
                             reasoning=value["reasoning"] or reasoning
+                            if activity_enabled and not buffered:
+                                line=activity.phase(value)
+                                if line:yield chunk(reason=line)
                             if playground:
                                 yield "data: "+json.dumps({"webbridge_progress":value})+"\n\n"
                             elif include_reasoning and not buffered and not protocol_context and reasoning:
@@ -1034,6 +1114,11 @@ class Bridge:
                                     yield "data: "+json.dumps({"error":{"message":"Structured content changed after streaming","type":"stream_correction"}})+"\n\n";break
                                 if part:yield chunk(part)
                                 if result.get("refusal"):yield chunk(extra={"refusal":result["refusal"]})
+                                if activity_enabled:
+                                    line=activity.calls(result.get("tool_calls",[]))
+                                    if line:
+                                        await self.event("chat.activity_tools",m["name"],rid,", ".join(c["function"]["name"] for c in result["tool_calls"]))
+                                        yield chunk(reason=line)
                                 for index,call in enumerate(result.get("tool_calls",[])):
                                     yield chunk(extra={"tool_calls":[{"index":index,**call}]})
                                 yield chunk(finish=result["finish_reason"]);break

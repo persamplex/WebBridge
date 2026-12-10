@@ -5,3 +5,15 @@
 **/node_modules
 **/dist
 **/.pytest_cache
+
+server.env
+**/server.env
+.env.*
+!.env.example
+runtime-data/
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.pem
+**/*.key
+**/*.log

@@ -118,7 +118,7 @@ DEFAULT_INSTRUCTIONS = ("Act on the caller's task using the tools actually decla
 
 def mode_settings():
     path=Path("/data/agent-mode.json")
-    defaults={"enabled":False,"compatibility":False,"instructions":DEFAULT_CUSTOM_INSTRUCTIONS,"auto_repair":True,"repair_attempts":2,"repair_instructions":DEFAULT_REPAIR_INSTRUCTIONS}
+    defaults={"enabled":False,"compatibility":False,"instructions":DEFAULT_CUSTOM_INSTRUCTIONS,"activity_summaries":True,"dynamic_context":True,"context_default_budget":0,"context_budgets":{},"auto_repair":True,"repair_attempts":2,"repair_instructions":DEFAULT_REPAIR_INSTRUCTIONS}
     if not path.exists():return defaults
     return {**defaults,**json.loads(path.read_text())}
 
@@ -129,12 +129,20 @@ def save_mode(payload):
     compatibility=payload.get("compatibility",old["compatibility"])
     if not isinstance(compatibility,bool):raise HTTPException(422,"Invalid compatibility setting")
     if compatibility and not old["compatibility"] and payload.get("confirm") is not True:raise HTTPException(409,"Explicit compatibility approval required")
+    activity=payload.get("activity_summaries",old["activity_summaries"])
+    if type(activity) is not bool:raise HTTPException(422,"Invalid activity summary setting")
+    dynamic=payload.get("dynamic_context",old["dynamic_context"])
+    default_budget=payload.get("context_default_budget",old["context_default_budget"])
+    budgets=payload.get("context_budgets",old["context_budgets"])
+    def valid_budget(x):return type(x) is int and (x==0 or 2048<=x<=200000)
+    if type(dynamic) is not bool or not valid_budget(default_budget) or not isinstance(budgets,dict) or len(budgets)>256 or not all(isinstance(k,str) and 1<=len(k)<=160 and valid_budget(v) for k,v in budgets.items()):
+        raise HTTPException(422,"Invalid context budget; use 0 (unlimited) or 2048–200000 characters")
     auto_repair=payload.get("auto_repair",old["auto_repair"])
     attempts=payload.get("repair_attempts",old["repair_attempts"])
     instructions=payload.get("repair_instructions",old["repair_instructions"])
     if type(auto_repair) is not bool or type(attempts) is not int or not 1<=attempts<=3 or not isinstance(instructions,str) or len(instructions)>8000:
         raise HTTPException(422,"Invalid automatic repair settings")
-    cfg={"enabled":payload["enabled"],"instructions":payload["instructions"],"compatibility":compatibility,"auto_repair":auto_repair,"repair_attempts":attempts,"repair_instructions":instructions}
+    cfg={"enabled":payload["enabled"],"instructions":payload["instructions"],"compatibility":compatibility,"activity_summaries":activity,"dynamic_context":dynamic,"context_default_budget":default_budget,"context_budgets":budgets,"auto_repair":auto_repair,"repair_attempts":attempts,"repair_instructions":instructions}
     import tempfile
     fd,tmp=tempfile.mkstemp(dir="/data")
     with os.fdopen(fd,"w") as f:json.dump(cfg,f,ensure_ascii=False)

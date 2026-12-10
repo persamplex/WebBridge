@@ -1,31 +1,253 @@
 importScripts("accounts.js");
 let socket, timer, reconnectTimer, attempt = 0, generation = 0;
 const jobs = new Map();
+// Presentation only: ownership is granted exclusively for extension-created tabs.
+const managedTabKey=id=>"wb_managed_group_"+id;
+let managedGroupChain=Promise.resolve();
+async function reconcileManagedGroups(newTab=null,origin=null){
+ const all=await chrome.storage.session.get(null);
+ const records=Object.entries(all).filter(([k])=>k.startsWith("wb_managed_group_"));
+ const byWindow=new Map();
+ for(const [key,record] of records){
+   try{
+     const id=Number(key.slice("wb_managed_group_".length)),tab=await chrome.tabs.get(id);
+     if(tab.pinned||tab.groupId!==record.group||new URL(tab.url).origin!==record.origin)continue;
+     if(!byWindow.has(tab.windowId))byWindow.set(tab.windowId,[]);
+     byWindow.get(tab.windowId).push({tab,origin:record.origin});
+   }catch{}
+ }
+ if(newTab&&!newTab.pinned&&newTab.groupId===-1){
+   if(!byWindow.has(newTab.windowId))byWindow.set(newTab.windowId,[]);
+   byWindow.get(newTab.windowId).push({tab:newTab,origin});
+ }
+ for(const [windowId,entries] of byWindow){
+   let group=null;
+   const ids=new Set(entries.map(e=>e.tab.id));
+   for(const {tab} of entries){
+     if(tab.groupId===-1)continue;
+     const members=await chrome.tabs.query({groupId:tab.groupId});
+     if(members.length&&members.every(t=>ids.has(t.id))){group=tab.groupId;break}
+   }
+   const movable=[];
+   for(const entry of entries){
+     const tab=await chrome.tabs.get(entry.tab.id).catch(()=>null);
+     if(!tab||tab.pinned||tab.windowId!==windowId||tab.groupId!==entry.tab.groupId)continue;
+     if(tab.groupId!==-1){
+       const members=await chrome.tabs.query({groupId:tab.groupId});
+       if(!members.every(t=>ids.has(t.id)))continue;
+     }
+     movable.push(entry);
+   }
+   if(!movable.length)continue;
+   const move=movable.filter(e=>e.tab.groupId!==group);
+   if(group===null)group=await chrome.tabs.group({tabIds:movable.map(e=>e.tab.id),createProperties:{windowId}});
+   else if(move.length)await chrome.tabs.group({groupId:group,tabIds:move.map(e=>e.tab.id)});
+   const saved={};
+   for(const e of movable)saved[managedTabKey(e.tab.id)]={group,origin:e.origin};
+   await chrome.storage.session.set(saved);
+   await chrome.tabGroups.update(group,{title:"WebBridge",color:"cyan"});
+ }
+}
+function queueManagedGroups(tab=null,origin=null){
+ managedGroupChain=managedGroupChain.catch(()=>{}).then(()=>reconcileManagedGroups(tab,origin)).catch(e=>console.debug("WebBridge tab group:",e.message));
+ return managedGroupChain;
+}
+async function markManagedTab(tab,origin){await queueManagedGroups(tab,origin)}
+chrome.runtime.onStartup.addListener(()=>void queueManagedGroups());
+chrome.runtime.onInstalled.addListener(()=>void queueManagedGroups());
+void queueManagedGroups();
+async function managedActivity(job,active){
+ try{
+   if(!job?.tab)return;
+   const owned=(await chrome.storage.session.get(managedTabKey(job.tab)))[managedTabKey(job.tab)];
+   if(!owned||owned.origin!==job.origin)return;
+   const tab=await chrome.tabs.get(job.tab);
+   if(tab.groupId!==owned.group||new URL(tab.url).origin!==owned.origin)return;
+   await chrome.scripting.executeScript({target:{tabId:job.tab},func:(on,origin)=>{
+     if(location.origin!==origin)return;
+     const id="__wb_activity_indicator";
+     const key="__wbActivityIndicatorTimer";
+     clearTimeout(globalThis[key]);
+     document.getElementById(id)?.remove();
+     if(!on)return;
+     const host=document.createElement("div");host.id=id;host.dataset.webbridgeUi="activity";
+     host.style.cssText="all:initial;position:fixed;right:18px;bottom:18px;z-index:2147483647;pointer-events:none";
+     const root=host.attachShadow({mode:"closed"}),badge=document.createElement("div");
+     badge.style.cssText="display:flex;align-items:center;gap:8px;background:#102637;color:#a8f3e1;border:1px solid #65e4c6;border-radius:20px;padding:8px 13px;font:600 12px system-ui;box-shadow:0 4px 18px #0005";
+     const arrow=document.createElement("span");arrow.textContent="➤";arrow.style.color="#65e4c6";
+     const label=document.createElement("span");label.textContent="WebBridge · Working";
+     badge.append(arrow,label);root.append(badge);document.documentElement.append(host);
+     globalThis[key]=setTimeout(()=>host.remove(),180000);
+   },args:[active,job.origin]});
+ }catch(e){console.debug("WebBridge activity:",e.message)}
+}
+
 let ttlSeconds=0,ttlSweeping=false;
 const ttlClosing=new Set();
 const ttlKey=k=>"ttl_meta_"+k;
 const expiredKey=k=>"expired_"+k;
+// A spare is owned by the extension until an atomic conversation allocation.
+const idleTabs=new Map(),idleClaims=new Map(),idleRetry=new Map(),openingKeys=new Set(),openingOrigins=new Map(),idleCreating=new Map();
+const idleStorageKey="wb_idle_owned_v2";
+let idleEnabled=false,idleTargets=[],idleSweep=false,idleAgain=false,idleEpoch=0,idleTimer=null,idleRestored=false;
+let idleStorageChain=Promise.resolve(),idlePreferred=null;
+const IDLE_CAP=1, IDLE_MAX_AGE=30*60*1000;
+function idleOrigin(value){try{return new URL(value).origin}catch{return ""}}
+function idleHome(value){try{const u=new URL(value);return ["http:","https:"].includes(u.protocol)&&!u.username&&!u.password?u.href:""}catch{return ""}}
+function idleTargetKey(t){return JSON.stringify([t.profile||"",t.version||0,idleHome(t.home_url)])}
+function idleTargetMap(){const map=new Map();for(const t of idleEnabled?idleTargets:[]){
+ const origin=idleOrigin(t.url),home=idleHome(t.home_url);
+ if(origin&&home&&idleOrigin(home)===origin&&!map.has(origin))map.set(origin,{...t,home_url:home});
+ }if(idlePreferred){const [origin,profile]=idlePreferred;const match=idleTargets.find(t=>idleOrigin(t.url)===origin&&t.profile===profile&&idleHome(t.home_url)&&idleOrigin(t.home_url)===origin);if(match){map.delete(origin);return new Map([[origin,{...match,home_url:idleHome(match.home_url)}],...map])}}return map}
+function persistIdle(){
+ const records=[...idleTabs.values(),...idleClaims.values()].map(({id,home,client,origin,targetKey,created})=>({id,home,client,origin,targetKey,created}));
+ idleStorageChain=idleStorageChain.catch(()=>{}).then(()=>chrome.storage.session.set({[idleStorageKey]:records}));
+ return idleStorageChain;
+}
+function idleProtected(id){return studioTabs.has(id)||[...jobs.values()].some(j=>j.tab===id)}
+async function safeDisposeIdle(entry){
+ try{
+  const tab=await chrome.tabs.get(entry.id),all=await chrome.storage.session.get(null);
+  if(tab.active||tab.audible||tab.pinned||tab.incognito||idleProtected(entry.id)||all["studio_"+entry.id]||
+    Object.entries(all).some(([k,v])=>(k.startsWith("profile_")||k.startsWith("conversation_"))&&v===entry.id))return false;
+  // Only close a still-owned page on its original URL, never a user's redirected tab.
+  if(idleHome(tab.url)!==entry.home&&tab.url!=="about:blank"&&tab.url!=="")return false;
+  const fresh=await chrome.tabs.get(entry.id);
+  if(fresh.active||fresh.audible||fresh.pinned||idleProtected(entry.id)||fresh.url!==tab.url)return false;
+  await chrome.tabs.remove(entry.id);return true;
+ }catch{return false}
+}
+async function restoreIdleOwnership(){
+ if(idleRestored)return;
+ idleRestored=true;
+ const stored=(await chrome.storage.session.get(idleStorageKey))[idleStorageKey]||[];
+ // After worker restart, never trust old readiness or claim state. Clean up only still-owned pages.
+ for(const entry of stored.slice(0,32))if(Number.isInteger(entry.id)&&idleHome(entry.home)===entry.home)await safeDisposeIdle(entry);
+ await persistIdle();
+}
+function scheduleIdle(delay=0){
+ if(idleTimer!==null){if(delay!==0)return;clearTimeout(idleTimer);idleTimer=null}
+ idleTimer=setTimeout(()=>{idleTimer=null;void maintainIdle().catch(()=>{})},delay);
+}
+function idleSettings(message){
+ if(typeof message.idle_page!=="boolean")return;
+ const targets=Array.isArray(message.idle_targets)?message.idle_targets:[];
+ if(idleEnabled!==message.idle_page||JSON.stringify(idleTargets)!==JSON.stringify(targets)){idleEpoch++;idleRetry.clear();idleEnabled=message.idle_page;idleTargets=targets}
+ scheduleIdle();
+}
+function idleBusy(origin){return accountLocks.has(origin)||[...jobs.values()].some(j=>j.recovering&&j.origin===origin)}
+async function discardIdle(origin,entry){
+ if(idleTabs.get(origin)!==entry)return;
+ idleTabs.delete(origin);
+ await safeDisposeIdle(entry);await persistIdle();
+}
+async function invalidateIdle(origin){
+ idleEpoch++;
+ const pending=idleCreating.get(origin);if(pending)await pending.catch(()=>{});
+ const entry=idleTabs.get(origin);if(entry)await discardIdle(origin,entry);
+ // Claims are reserved until allocation settles; account/recovery paths refuse concurrent opens.
+}
+function releaseIdleUser(id){
+ let changed=false;
+ for(const [origin,entry] of idleTabs)if(entry.id===id){idleTabs.delete(origin);changed=true}
+ if(idleClaims.delete(id))changed=true;
+ if(changed){void persistIdle().catch(()=>{});scheduleIdle(1000)}
+}
+function idleEligible(entry,tab){
+ return tab&&!tab.audible&&!tab.pinned&&!tab.incognito&&tab.status==="complete"&&idleHome(tab.url)===entry.home&&!idleProtected(entry.id);
+}
+async function maintainIdle(){
+ if(idleSweep){idleAgain=true;return}
+ idleSweep=true;
+ try{
+  await restoreIdleOwnership();
+  const ws=socket,client=state.clientId,epoch=idleEpoch;
+  const connected=state.status==="connected"&&ws?.readyState===WebSocket.OPEN;
+  const candidates=connected?idleTargetMap():new Map();
+  let selected;for(const item of candidates){const [origin]=item;if(!idleBusy(origin)&&(idleRetry.get(origin)||0)<=Date.now()&&await chrome.permissions.contains({origins:[origin+"/*"]})){selected=item;break}}
+  const targets=new Map(selected?[selected]:[]);
+  for(const [origin,entry] of idleTabs){
+   const target=targets.get(origin);
+   let valid=!!target&&entry.client===client&&entry.targetKey===idleTargetKey(target)&&Date.now()-entry.created<IDLE_MAX_AGE&&!idleBusy(origin);
+   if(valid){try{const tab=await chrome.tabs.get(entry.id);valid=tab.status==="loading"&&idleHome(tab.pendingUrl||tab.url)===entry.home&&!tab.pinned&&!tab.audible&&!tab.incognito&&!idleProtected(entry.id)||idleEligible(entry,tab)&&!tab.discarded;valid=valid&&await chrome.permissions.contains({origins:[origin+"/*"]})}catch{valid=false}}
+   if(!valid)await discardIdle(origin,entry);
+  }
+  for(const origin of idleRetry.keys())if(!candidates.has(origin)||idleRetry.get(origin)<=Date.now())idleRetry.delete(origin);
+  for(const [origin,target] of targets){
+   if(!idleEnabled||socket!==ws||state.clientId!==client||idleEpoch!==epoch)break;
+   if(idleTabs.size+idleClaims.size+idleCreating.size>=IDLE_CAP||idleRetry.has(origin)||idleBusy(origin)||openingOrigins.has(origin))continue;
+   if(!await chrome.permissions.contains({origins:[origin+"/*"]})||!idleEnabled||socket!==ws||idleEpoch!==epoch||idleBusy(origin)||openingOrigins.has(origin))continue;
+   let entry;
+   try{
+    const creation=(async()=>{
+      const tab=await chrome.tabs.create({url:target.home_url,active:false});
+      entry={id:tab.id,home:target.home_url,client,origin,targetKey:idleTargetKey(target),created:Date.now(),ready:false};
+      idleTabs.set(origin,entry);await persistIdle();
+      await markManagedTab(tab,origin);
+      return tab;
+    })();
+    idleCreating.set(origin,creation);
+    let tab;try{tab=await creation}finally{idleCreating.delete(origin)}
+    if(idleEpoch!==epoch||idleBusy(origin)||socket!==ws){await discardIdle(origin,entry);continue}
+    const job={tab:tab.id,ws,cancelled:false,origin};
+    const until=Date.now()+25000;
+    while(Date.now()<until&&idleEnabled&&idleTabs.get(origin)===entry&&socket===ws&&idleEpoch===epoch&&!idleBusy(origin)){
+     try{if(idleEligible(entry,await chrome.tabs.get(tab.id))&&(await agentCall(job,"idle_ready",target)).ready){entry.ready=true;break}}catch{}
+     await pause(250);
+    }
+    if(!entry.ready||!idleEnabled||socket!==ws||idleEpoch!==epoch||idleBusy(origin)){idleRetry.set(origin,Date.now()+60000);await discardIdle(origin,entry)}
+   }catch{idleRetry.set(origin,Date.now()+60000);if(entry)await discardIdle(origin,entry)}
+  }
+ }finally{idleSweep=false;if(idleAgain){idleAgain=false;scheduleIdle(250)}}
+}
+async function takeIdle(origin,home,args,ws,profile){
+ if(!idleEnabled||idleBusy(origin)||!await chrome.permissions.contains({origins:[origin+"/*"]}))return null;
+ const entry=idleTabs.get(origin),target=idleTargetMap().get(origin);
+ if(!entry?.ready||!target||entry.client!==state.clientId||entry.home!==home||target.profile!==profile||entry.targetKey!==idleTargetKey(target)||Date.now()-entry.created>=IDLE_MAX_AGE)return null;
+ idleTabs.delete(origin);idleClaims.set(entry.id,entry);
+ const epoch=idleEpoch;let success=false;
+ try{
+  await persistIdle();
+  const tab=await chrome.tabs.get(entry.id);
+  if(!idleEligible(entry,tab)||tab.discarded||idleBusy(origin))return null;
+  // Readiness was established when the spare was prepared. Claim is metadata-only:
+  // no reload, navigation, script injection or repeated DOM readiness probe.
+  const fresh=await chrome.tabs.get(tab.id);
+  if(idleClaims.get(tab.id)===entry&&idleEnabled&&socket===ws&&idleEpoch===epoch&&idleEligible(entry,fresh)&&!fresh.discarded&&!idleBusy(origin)){success=true;return fresh}
+ }catch{}finally{
+  if(!success&&idleClaims.get(entry.id)===entry){idleClaims.delete(entry.id);await safeDisposeIdle(entry);await persistIdle()}
+ }
+ return null;
+}
+async function finishIdleClaim(id){if(idleClaims.delete(id))await persistIdle();scheduleIdle()}
+function finishOpening(key,origin){
+ if(!key||!openingKeys.delete(key))return;
+ const n=(openingOrigins.get(origin)||1)-1;
+ if(n)openingOrigins.set(origin,n);else openingOrigins.delete(origin);
+ scheduleIdle();
+}
 function applyTTL(value){ttlSeconds=Number.isInteger(value)&&value>=0&&value<=86400?value:0}
 async function touchConversation(key,tab,origin,lease=0){
  if(!key.startsWith("conversation_"))return;
  await chrome.storage.session.set({[ttlKey(key)]:{tab,origin,clientId:state.clientId,last:Date.now(),lease:Date.now()+lease}});
 }
 async function expireConversations(){
- if(ttlSweeping||!ttlSeconds||state.status!=="connected"||!state.clientId)return;
+ if(ttlSweeping||state.status!=="connected"||!state.clientId)return;
  ttlSweeping=true;
  try{
    const all=await chrome.storage.session.get(null),now=Date.now();
    const tombstones=Object.entries(all).filter(([k,v])=>k.startsWith("expired_conversation_")).sort((a,b)=>b[1]-a[1]);
    const old=tombstones.filter((x,i)=>i>=500||now-x[1]>86400000).map(x=>x[0]);
    if(old.length)await chrome.storage.session.remove(old);
+   if(!ttlSeconds)return;
    for(const [metaKey,meta] of Object.entries(all)){
      if(!metaKey.startsWith("ttl_meta_conversation_")||meta?.clientId!==state.clientId||now-meta.last<ttlSeconds*1000||now<meta.lease)continue;
      const key=metaKey.slice("ttl_meta_".length),id=meta.tab;
-     if(all[key]!==id||studioTabs.has(id)||accountLocks.has(meta.origin)||[...jobs.values()].some(j=>j.tab===id))continue;
+     if(all[key]!==id||openingKeys.has(key)||studioTabs.has(id)||accountLocks.has(meta.origin)||[...jobs.values()].some(j=>j.tab===id))continue;
      ttlClosing.add(id);
      try{
        const tab=await chrome.tabs.get(id),fresh=await chrome.storage.session.get([key,metaKey,"studio_"+id]);
-       if(tab.active||tab.audible||tab.status==="loading"||fresh["studio_"+id]||new URL(tab.url).origin!==meta.origin||fresh[key]!==id||Date.now()-fresh[metaKey]?.last<ttlSeconds*1000||Date.now()<fresh[metaKey]?.lease||[...jobs.values()].some(j=>j.tab===id)||!ttlSeconds)continue;
+       if(tab.active||tab.audible||tab.pinned||tab.status==="loading"||fresh["studio_"+id]||new URL(tab.url).origin!==meta.origin||fresh[key]!==id||Date.now()-fresh[metaKey]?.last<ttlSeconds*1000||Date.now()<fresh[metaKey]?.lease||openingKeys.has(key)||[...jobs.values()].some(j=>j.tab===id)||!ttlSeconds)continue;
        await chrome.storage.session.set({[expiredKey(key)]:Date.now()});
        try{await chrome.tabs.remove(id)}catch(e){await chrome.storage.session.remove(expiredKey(key));throw e}
        await chrome.storage.session.remove([key,metaKey]);
@@ -34,7 +256,7 @@ async function expireConversations(){
    }
  }finally{ttlSweeping=false}
 }
-setInterval(()=>void expireConversations().catch(()=>{}),1000);
+setInterval(()=>{if(ttlSeconds)void expireConversations().catch(()=>{})},1000);
 const studioPending=new Map();
 const studioTabs=new Set();
 const studioOrigins=new Map();
@@ -52,6 +274,7 @@ function report(status, extra = {}) {
   chrome.runtime.sendMessage({type: "state", state}).catch(() => {});
 }
 function stop() {
+  idleEpoch++;idleEnabled=false;idleTargets=[];scheduleIdle();
   generation++;
   clearInterval(timer);clearInterval(pingTimer);pingFlight=null; clearTimeout(reconnectTimer); reconnectTimer = undefined;
   for(const p of studioPending.values()){clearTimeout(p.timer);p.reject(Error("Connection changed"))}studioPending.clear();
@@ -92,7 +315,8 @@ async function connect() {
     if(message.type==="studio_result"){
       const p=studioPending.get(message.id);if(p){studioPending.delete(message.id);clearTimeout(p.timer);message.error?p.reject(Error(message.error)):p.resolve(message.result)}return;
     }
-    if(message.type==="client_settings"||message.type==="heartbeat_ack"){if(typeof message.extension_version==="string")state.latestVersion=message.extension_version;applyTTL(message.tab_ttl_seconds);void expireConversations().catch(()=>{});return;}
+    if(message.type==="idle_settings"){idleSettings(message);return;}
+    if(message.type==="client_settings"||message.type==="heartbeat_ack"){if(typeof message.extension_version==="string")state.latestVersion=message.extension_version;applyTTL(message.tab_ttl_seconds);idleSettings(message);void expireConversations().catch(()=>{});return;}
     if (message.type === "rpc") { void rpc(ws,message); return; }
     if (message.type === "rpc_cancel") { const job=jobs.get(message.id); if(job){
       job.cancelled=true;
@@ -105,8 +329,8 @@ async function connect() {
       applyTTL(message.tab_ttl_seconds);
       for(const tab of await chrome.tabs.query({active:true}))previouslyActive.set(tab.windowId,tab.id);
       attempt = 0;
-      report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null,latestVersion:message.extension_version||null});
-      const ping=()=>{if(socket!==ws||ws.readyState!==WebSocket.OPEN)return;if(pingFlight&&performance.now()-pingFlight.start<10000)return;if(pingFlight)report(state.status,{pingMs:null});const nonce=crypto.randomUUID();pingFlight={nonce,start:performance.now()};ws.send(JSON.stringify({type:"ping",nonce}))};
+      report("connected", {clientName: message.client_name,clientId:message.client_id,pingMs:null,latestVersion:message.extension_version||null});idleSettings(message);
+      const ping=()=>{if(socket!==ws||ws.readyState!==WebSocket.OPEN)return;if(pingFlight){if(performance.now()-pingFlight.start<30000)return;report("connecting",{pingMs:null,error:"Heartbeat timed out; reconnecting"});ws.close(4000,"Heartbeat timeout");return;}const nonce=crypto.randomUUID();pingFlight={nonce,start:performance.now()};ws.send(JSON.stringify({type:"ping",nonce}))};
       clearInterval(pingTimer);pingTimer=setInterval(ping,5000);ping();
       const heartbeat = async () => {
         if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
@@ -124,7 +348,7 @@ async function connect() {
   };
   ws.onclose = async (event) => {
     if (socket !== ws) return;
-    socket = undefined;
+    socket = undefined;idleEpoch++;idleEnabled=false;idleTargets=[];scheduleIdle();
     for(const job of jobs.values()){job.cancelled=true;if(job.tab)chrome.tabs.sendMessage(job.tab,{type:"agent_cancel"}).catch(()=>{});}
     clearInterval(timer);clearInterval(pingTimer);pingFlight=null;
     for(const p of studioPending.values()){clearTimeout(p.timer);p.reject(Error("Server disconnected"))}studioPending.clear();
@@ -182,6 +406,10 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       studioFromTab(sender,message).then(result=>reply({result}),e=>reply({error:e.message}));return true;
     }
     const job=jobs.get(message.id);
+    if(message.type==="agent_stream_changed"&&job?.tab===sender.tab?.id&&sender.frameId===0&&!job.cancelled&&socket===job.ws){
+      try{if(new URL(sender.url).origin!==job.origin)return}catch{return}
+      job.streamDirty=true;job.streamWake?.();return;
+    }
     if(message.type==="agent_delta" && job?.tab===sender.tab?.id && socket===job.ws && socket.readyState===WebSocket.OPEN) socket.send(JSON.stringify({type:"rpc_delta",id:message.id,text:message.text}));
     return;
   }
@@ -216,7 +444,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(!["https:","http:"].includes(u.protocol)||u.username||u.password||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Website permission required");
       const tab=await chrome.tabs.create({url:u.href,active:true});await waitForTab(tab.id);await launchStudio(tab.id);
     } else if(message.type==="reload_extension"){
-      if(jobs.size||studioPending.size)throw Error("Wait for running operations before reloading");
+      if(jobs.size||openingKeys.size||studioPending.size)throw Error("Wait for running operations before reloading");
       setTimeout(()=>chrome.runtime.reload(),100);
       return {state};
     } else if (message.type === "settings") {
@@ -235,7 +463,7 @@ chrome.alarms.create("reconnect", {periodInMinutes: 1});
 connect();
 
 async function rpc(ws,m){
- let terminal=null;
+ let terminal=null,openingKey=null,openingOrigin=null,allocation=null;
  const sendReply=(type,data)=>{if(socket===ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type,id:m.id,...data}))};
  const reply=(type,data)=>{
    if(type==="rpc_result"||type==="rpc_error")terminal={type,data};
@@ -249,6 +477,10 @@ async function rpc(ws,m){
   const conversation=m.args?.conversation;
   if(conversation&&!/^[a-f0-9-]{36}$/.test(conversation))throw Error("Invalid conversation ID");
   const key=conversation?"conversation_"+m.profile+"_"+conversation:"profile_"+m.profile;
+  if(m.command==="conversation_open"){
+    if(openingKeys.has(key))throw Error("Conversation allocation already in progress");
+    openingKey=key;openingOrigin=url.origin;allocation={tab:null,ws,cancelled:false,origin:url.origin};jobs.set(m.id,allocation);openingKeys.add(key);openingOrigins.set(url.origin,(openingOrigins.get(url.origin)||0)+1);
+  }
   const binding=await chrome.storage.session.get([key,expiredKey(key)]),prev=binding[key];
   if(prev&&ttlClosing.has(prev))throw Error("Conversation tab is expiring; start a new conversation");
   if(conversation&&binding[expiredKey(key)]&&!prev){
@@ -258,22 +490,28 @@ async function rpc(ws,m){
   if(m.command==="conversation_open"){
     if(!conversation||!await chrome.permissions.contains({origins:[url.origin+"/*"]}))throw Error("Grant website permission first");
     if(prev){
+      checkJob(allocation);
       try{const tab=await chrome.tabs.get(prev);if(new URL(tab.url).origin===url.origin){await touchConversation(key,prev,url.origin,180000);reply("rpc_result",{result:{created:false,tab_id:prev}});return}}catch{}
       throw Error("Conversation tab is missing or changed; start a new conversation ID");
     }
     const home=new URL(m.args.home_url||url.origin+"/");
     if(home.origin!==url.origin||home.username||home.password)throw Error("Invalid home URL");
     const bindings=await chrome.storage.session.get(null);
-    if(Object.keys(bindings).filter(k=>k.startsWith("conversation_"+m.profile+"_")).length>=20)throw Error("Too many conversation tabs. Close an unused conversation tab first.");
+    if(new Set([...Object.keys(bindings).filter(k=>k.startsWith("conversation_"+m.profile+"_")),...[...openingKeys].filter(k=>k.startsWith("conversation_"+m.profile+"_"))]).size>20)throw Error("Too many conversation tabs. Close an unused conversation tab first.");
     if([...jobs.values()].some(j=>j.recovering&&j.origin===url.origin))throw Error("Website recovery is in progress");
-    const tab=await chrome.tabs.create({url:home.href,active:false});
-    const job={tab:tab.id,ws,cancelled:false,origin:url.origin};jobs.set(m.id,job);
+    const eligibleIdle=!m.args.private&&!m.args.account_profile&&!["private","button","current"].includes(m.args.session?.strategy);
+    if(eligibleIdle){idlePreferred=[url.origin,m.profile]}
+    const spare=eligibleIdle?await takeIdle(url.origin,home.href,m.args,ws,m.profile):null;
+    const tab=spare||await chrome.tabs.create({url:home.href,active:false});
+    if(!spare)await markManagedTab(tab,url.origin);
+    const job=allocation;job.tab=tab.id;
+    job.managedOpening=true;await managedActivity(job,true);
     try{
       checkJob(job);
       const args={...m.args,strategy:m.args.private?"private":"home",home_url:home.href};
       // A newly opened home page already represents a fresh chat. No New chat button required.
       if(m.args.private){await waitForTab(tab.id);await startSession(job,args)}
-      else{
+      else if(!spare){
         let ready=false;
         const until=Date.now()+25000;
         while(Date.now()<until){
@@ -283,10 +521,17 @@ async function rpc(ws,m){
         }
         if(!ready)throw Error("Could not verify an empty conversation on the Home URL");
       }
-      await chrome.storage.session.set({[key]:tab.id});
-      await touchConversation(key,tab.id,url.origin,180000);
-      reply("rpc_result",{result:{created:true,tab_id:tab.id}});
-    }catch(e){await chrome.tabs.remove(tab.id).catch(()=>{});throw e}
+      checkJob(job);
+      if(spare&&(!idleClaims.has(tab.id)||!idleEnabled||!idleTargets.some(t=>idleOrigin(t.url)===url.origin&&idleTargetKey(t)===idleClaims.get(tab.id).targetKey)))throw Error("Prepared tab ownership or settings changed; retry safely");
+      if(accountLocks.has(url.origin)||[...jobs.values()].some(j=>j!==job&&j.recovering&&j.origin===url.origin))throw Error("Website session changed during allocation");
+      await chrome.storage.session.set({[key]:tab.id,[ttlKey(key)]:{tab:tab.id,origin:url.origin,clientId:state.clientId,last:Date.now(),lease:Date.now()+180000}});
+      // Binding and TTL lease are committed. This tab is no longer a spare.
+      // Refill immediately, independently of the conversation's generation.
+      if(spare)await finishIdleClaim(tab.id);
+      finishOpening(openingKey,openingOrigin);openingKey=null;
+      reply("rpc_result",{result:{created:true,tab_id:tab.id,idle_reused:!!spare}});
+    }catch(e){if(spare){const entry=idleClaims.get(tab.id);if(entry){idleClaims.delete(tab.id);jobs.delete(m.id);await safeDisposeIdle(entry);await persistIdle()}}else{try{const current=await chrome.tabs.get(tab.id);if(!current.active&&!current.audible&&!current.pinned&&!studioTabs.has(tab.id)&&idleOrigin(current.url)===url.origin)await chrome.tabs.remove(tab.id)}catch{}}throw e}
+    finally{if(spare)await finishIdleClaim(tab.id)}
     return;
   }
   if(m.command==="open"){
@@ -305,9 +550,11 @@ async function rpc(ws,m){
   if(!await chrome.permissions.contains({origins:[url.origin+"/*"]}))throw Error("Open extension on website and click Allow this website");
   if([...jobs.values()].some(j=>j.tab===prev))throw Error("Profile tab is busy");
    if([...jobs.values()].some(j=>j.recovering&&j.origin===url.origin))throw Error("Website recovery is in progress");
+  if(ttlClosing.has(prev)||openingKeys.has(key)||accountLocks.has(url.origin))throw Error("Conversation allocation or expiry in progress");
   const job={tab:prev,ws,cancelled:false,origin:url.origin,conversationKey:conversation?key:null};jobs.set(m.id,job);
+  if(conversation)await managedActivity(job,true);
   if(m.command==="chat"){
-    job.chatArgs=m.args;
+    job.chatArgs=m.args;job.streamId=m.id;
     try{const result=await runChat(job,m.args,reply);reply("rpc_result",{result});return}
     catch(e){
       if(job.ruleFired)throw e;
@@ -354,11 +601,16 @@ async function rpc(ws,m){
   reply("rpc_result",{result:result.result});
  }catch(e){reply("rpc_error",{error:e.message||"Browser operation failed"})}
  finally{const job=jobs.get(m.id);if(job?.stopTask)await job.stopTask;
+   if(job?.streamId){job.streamWake?.();await chrome.tabs.sendMessage(job.tab,{type:"agent_command",command:"stream_watch_stop",args:{watch_id:job.streamId}},{frameId:0}).catch(()=>{});}
+
    if(job?.conversationKey){
      const lease=m.command==="chat"&&(job.submitted||job.submissionAttempted)&&terminal?.type!=="rpc_result"?120000:m.command==="workflow"&&terminal?.type==="rpc_result"?15000:0;
-     await touchConversation(job.conversationKey,job.tab,job.origin,lease).catch(()=>{});
+     try{if((await chrome.storage.session.get(job.conversationKey))[job.conversationKey]===job.tab)await touchConversation(job.conversationKey,job.tab,job.origin,lease)}catch{}
    }
+   if(job?.tab&&(job.managedOpening||job.conversationKey))await managedActivity(job,false);
    jobs.delete(m.id);
+   finishOpening(openingKey,openingOrigin);
+   if(job?.recovering)scheduleIdle(250);
    // A following command must never see the previous job as busy after its result.
    if(terminal)sendReply(terminal.type,terminal.data);
  }
@@ -368,7 +620,7 @@ function studioRequest(operation,data={}){
  if(state.status!=="connected"||!socket||socket.readyState!==WebSocket.OPEN)return Promise.reject(Error("WebBridge is offline"));
  const id=crypto.randomUUID();
  return new Promise((resolve,reject)=>{
-  const timer=setTimeout(()=>{studioPending.delete(id);reject(Error("Server response timed out"))},operation==="validate"?270000:20000);
+  const timer=setTimeout(()=>{studioPending.delete(id);reject(Error("Server response timed out"))},["validate","variant_validate"].includes(operation)?270000:20000);
   studioPending.set(id,{resolve,reject,timer});
   try{socket.send(JSON.stringify({type:"studio_request",id,operation,data}))}catch(e){clearTimeout(timer);studioPending.delete(id);reject(e)}
  });
@@ -443,6 +695,7 @@ async function studioFrame(sender,m){
  return studioFromTab({...sender,url:tab.url},{operation:m.operation,data});
 }
 async function launchStudio(tabId){
+ releaseIdleUser(tabId);
  const tab=await chrome.tabs.get(tabId),u=new URL(tab.url);
  if(!["https:","http:"].includes(u.protocol)||!await chrome.permissions.contains({origins:[u.origin+"/*"]}))throw Error("Grant this website access first");
  if(state.status!=="connected")throw Error("Connect to WebBridge first");
@@ -484,7 +737,8 @@ async function drainLaunches(){
    }while(drainAgain)
  }finally{draining=false}
 }
-chrome.permissions.onAdded.addListener(()=>{void drainLaunches();setTimeout(()=>void drainLaunches(),500)});
+chrome.permissions.onRemoved.addListener(()=>scheduleIdle());
+chrome.permissions.onAdded.addListener(()=>{scheduleIdle();void drainLaunches();setTimeout(()=>void drainLaunches(),500)});
 async function waitForTab(tabId){
  if((await chrome.tabs.get(tabId)).status==="complete")return;
  await new Promise((resolve,reject)=>{
@@ -496,6 +750,8 @@ async function waitForTab(tabId){
  });
 }
 chrome.tabs.onRemoved.addListener(async id=>{
+ void chrome.storage.session.remove(managedTabKey(id)).catch(()=>{});
+ releaseIdleUser(id);
  studioTabs.delete(id);frameReady.delete(id);studioOrigins.delete(id);await chrome.storage.session.remove("studio_"+id);
  const bindings=await chrome.storage.session.get(null);
  const stale=Object.entries(bindings).filter(([k,v])=>(k.startsWith("profile_")||k.startsWith("conversation_"))&&v===id).map(([k])=>k);
@@ -504,6 +760,7 @@ chrome.tabs.onRemoved.addListener(async id=>{
 
 const previouslyActive=new Map();
 chrome.tabs.onActivated.addListener(async({tabId,windowId})=>{
+ // Viewing a spare does not consume it; only a committed conversation does.
  const previous=previouslyActive.get(windowId);previouslyActive.set(windowId,tabId);
  const all=await chrome.storage.session.get(null);
  for(const [key,meta] of Object.entries(all))if(key.startsWith("ttl_meta_conversation_")&&(meta?.tab===tabId||meta?.tab===previous)){
@@ -511,6 +768,8 @@ chrome.tabs.onActivated.addListener(async({tabId,windowId})=>{
  }
 });
 chrome.tabs.onUpdated.addListener((id,change)=>{
+ if(change.status==="complete"){const job=[...jobs.values()].find(j=>j.tab===id&&!j.cancelled&&(j.managedOpening||j.conversationKey));if(job)void managedActivity(job,true);}
+ if(change.url||change.pinned||change.audible){const entry=[...idleTabs.values(),...idleClaims.values()].find(e=>e.id===id);if(entry&&(change.pinned||change.audible||(change.url&&idleHome(change.url)!==entry.home&&change.url!=="about:blank")))releaseIdleUser(id)}
  if(change.url||change.status==="complete")void maintainStudio(id,change);
 });
 async function maintainStudio(id,change){
@@ -544,9 +803,17 @@ async function agentCall(job,command,args,retry=true){
  if(r.error)throw Error(r.error);
  return r.result;
 }
+async function waitStreamChange(job,ms){
+ if(job.streamDirty){job.streamDirty=false;return}
+ await new Promise(resolve=>{
+   let timer;
+   const finish=()=>{clearTimeout(timer);job.streamWake=null;job.streamDirty=false;resolve()};
+   job.streamWake=finish;timer=setTimeout(finish,ms);
+ });
+}
 async function runChat(job,args,reply){
- const started=Date.now(),deadline=started+90000;
- const noResponseMs=args.allow_recovery&&args.recovery?.enabled?Math.max(10000,Math.min(90000,(args.recovery.no_response_seconds||55)*1000)):55000;
+ const started=Date.now();
+ const noResponseMs=args.allow_recovery&&args.recovery?.enabled?Math.max(10000,Math.min(90000,(args.recovery.no_response_seconds||55)*1000)):90000;
  let baseline;
  reply("rpc_progress",{phase:"preparing_input",reasoning:"",stop:false});
  if(args.allow_recovery&&args.fallback?.enabled){
@@ -560,6 +827,9 @@ async function runChat(job,args,reply){
  if(!baseline)throw Error("Input not found on current page. Capture a Home or In-chat hint.");
  reply("rpc_progress",{phase:"input_ready",reasoning:"",stop:false,elapsed_ms:Date.now()-started,prepare_ms:baseline.prepare_ms,paste_ms:baseline.paste_ms,snapshot_ms:baseline.snapshot_ms,chars:args.prompt.length,insert_method:baseline.insert_method,verification:baseline.verification});
  reply("rpc_progress",{phase:"sending",reasoning:"",stop:false});
+ let observerActive=false;
+ try{const r=await agentCall(job,"stream_watch_start",{...args,watch_id:job.streamId});observerActive=!!r?.watching}catch{}
+ reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,stream_source:observerActive?"observer+poll":"poll"});
  const sendStarted=Date.now();
  job.submissionAttempted=true;
  let submittedResult;
@@ -571,9 +841,9 @@ async function runChat(job,args,reply){
    }
    // The click may have navigated the document; never submit a second time.
  }
- job.submitted=true;job.submitAt=Date.now();
+ job.submitted=true;job.submitAt=Date.now();const deadline=job.submitAt+150000;
  reply("rpc_progress",{phase:"waiting",reasoning:"",stop:false,elapsed_ms:Date.now()-sendStarted,verification:submittedResult?.verification});
- let last="",changed=Date.now(),sawStop=false,lastError="",reasoning="",progressKey="";
+ let last="",changed=Date.now(),sawStop=false,lastError="",reasoning="",progressKey="",lastActivity=job.submitAt;
  const oldReasoning=new Map();for(const r of baseline.reasoning||[])oldReasoning.set(r.text,(oldReasoning.get(r.text)||0)+1);
  const oldCounts=new Map();for(const r of baseline.responses)oldCounts.set(r.text,(oldCounts.get(r.text)||0)+1);
  while(Date.now()<deadline){
@@ -617,6 +887,7 @@ async function runChat(job,args,reply){
    job.lastAnswer=last;
    if(args.allow_recovery&&args.fallback?.enabled)await checkFallback(job,args,reply,"waiting",snap,{elapsed:Date.now()-job.submitAt,answer:last});
    if(snap.thinking)changed=Date.now();
+   if(snap.thinking||snap.stop||newReason.length||next)lastActivity=Date.now();
    const stopping=!!snap.stop;sawStop=sawStop||stopping;
    const complete=!!snap.complete&&(snap.doc!==baseline.doc||snap.complete!==baseline.complete||sawStop&&!stopping);
    const quiet=Math.max(3000,Math.min(20000,(args.session?.quiet_seconds||6)*1000));
@@ -627,8 +898,8 @@ async function runChat(job,args,reply){
    const waitMs=explicitDone?1400:exactProbe&&!args.session?.strict_completion&&!args.elements.stop&&!args.elements.completion?1500:quiet;
    if(exactProbe&&!snap.thinking&&!snap.stopNamed&&Date.now()-changed>1500)return last;
    if(last&&!snap.thinking&&!stopping&&(explicitDone||!args.session?.strict_completion)&&Date.now()-changed>waitMs)return last;
-   if(!last&&!snap.thinking&&!stopping&&Date.now()-started>noResponseMs)throw Error("No new assistant response detected. Recapture the response container in In-chat view.");
-   await pause(75);
+   if(!last&&!snap.thinking&&!stopping&&Date.now()-lastActivity>noResponseMs)throw Error("No new assistant response detected after the inactivity limit. Check whether the site responded and whether the In-chat response locator matches.");
+   await waitStreamChange(job,observerActive?250:75);
  }
  throw Error("Response did not finish in time. "+(lastError||(args.session?.strict_completion?"Required completion signal was not observed. Check Stop/Completion mapping.":"Check Stop/Completion mapping and response preview.")));
 }
@@ -734,7 +1005,8 @@ async function recoverSite(job,args,config){
  const tab=await chrome.tabs.get(job.tab),home=new URL(args.session?.home_url||job.origin+"/");
  if(new URL(tab.url).origin!==job.origin||home.origin!==job.origin||home.username||home.password)throw Error("Recovery must stay on the approved website");
  if(!await chrome.permissions.contains({origins:[job.origin+"/*"]}))throw Error("Website permission not granted");
- if([...jobs.values()].some(j=>j!==job&&j.origin===job.origin))throw Error("Another operation is active on this website");
+ if(openingOrigins.has(job.origin)||[...jobs.values()].some(j=>j!==job&&j.origin===job.origin))throw Error("Another operation is active on this website");
+ await invalidateIdle(job.origin);
  const cooldownKey="recovery_last_"+job.origin;
  if(Date.now()-((await chrome.storage.session.get(cooldownKey))[cooldownKey]||0)<60000)throw Error("Recovery cooldown is active");
  if(config.steps.includes("clear_site_data")){

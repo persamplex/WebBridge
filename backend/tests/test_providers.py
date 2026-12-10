@@ -15,9 +15,9 @@ def test_names_and_legacy_alias():
     p["status"]="draft"
     assert list(visible_models(p,[]))==[]
 
-def test_activation_requires_final_verification():
+def test_activation_accepts_click_recordings_and_legacy_verification():
     with pytest.raises(HTTPException):activation_steps([])
     loc={"role":"action","tag":"button","selectors":["#model"]}
-    with pytest.raises(HTTPException):activation_steps([{"operation":"click","target":loc}])
+    assert activation_steps([{"operation":"click","target":loc}])[0]["operation"]=="click"
     steps=activation_steps([{"operation":"click","target":loc},{"operation":"verify","target":loc,"check":"text","fixed_value":"GPT-6"}])
     assert steps[-1]["fixed_value"]=="GPT-6"

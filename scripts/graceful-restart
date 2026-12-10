@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Drain the running single-worker WebBridge before restarting it.
+set -euo pipefail
+container="${1:-webbridge}"
+limit="${WEBBRIDGE_DRAIN_TIMEOUT:-300}"
+[[ "$limit" =~ ^[0-9]+$ ]] || { echo "Invalid drain timeout" >&2; exit 2; }
+# The admin credential stays within the container; never print it.
+api() {
+  docker exec "$container" python -c '
+import os,sys,urllib.request
+method,path=sys.argv[1:]
+req=urllib.request.Request("http://127.0.0.1:8000/api/maintenance/"+path,method=method,headers={"Authorization":"Bearer "+os.environ["WEBBRIDGE_ADMIN_TOKEN"]})
+with urllib.request.urlopen(req,timeout=5) as r:print(r.read().decode())
+' "$1" "$2"
+}
+# Serialize concurrent maintenance commands on this host.
+exec 9>/run/lock/webbridge-graceful-restart.lock
+flock -n 9 || { echo "Another restart is already running." >&2; exit 1; }
+armed=0
+cleanup(){ if ((armed)); then api POST resume >/dev/null 2>&1 || true; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+api POST drain
+armed=1
+deadline=$((SECONDS+limit))
+while :; do
+  status=$(api GET status)
+  echo "$status"
+  if python3 -c 'import json,sys;sys.exit(not json.loads(sys.argv[1])["safe_to_restart"])' "$status"; then break; fi
+  if ((SECONDS>=deadline)); then echo "Drain timed out; restart cancelled, accepting requests again." >&2; exit 1; fi
+  sleep 2
+done
+# No new operations can enter between the idle check and the restart.
+docker restart -t 30 "$container"
+armed=0
+for ((i=0;i<30;i++)); do
+  if api GET status; then echo "WebBridge restarted; maintenance gate reset."; exit 0; fi
+  sleep 1
+done
+echo "Container restarted but readiness check failed." >&2
+exit 1

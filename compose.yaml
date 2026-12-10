@@ -1,5 +1,22 @@
 services:
+  webbridge:
+    build:
+      context: .
+      args:
+        WEBBRIDGE_PUBLIC_URL: ${WEBBRIDGE_PUBLIC_URL:?Set WEBBRIDGE_PUBLIC_URL in server.env}
+    image: webbridge:local
+    restart: unless-stopped
+    env_file: server.env
+    network_mode: bridge
+    ports:
+      - "127.0.0.1:${WEBBRIDGE_PORT:-19497}:8000"
+    volumes:
+      - webbridge-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
   postgres:
+    profiles: [dev]
     image: postgres:17-alpine
     environment:
       POSTGRES_DB: webbridge
@@ -10,4 +27,5 @@ services:
     volumes:
       - webbridge-db:/var/lib/postgresql/data
 volumes:
+  webbridge-data:
   webbridge-db:

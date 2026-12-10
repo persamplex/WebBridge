@@ -5,7 +5,7 @@ import re
 from urllib.parse import urlsplit
 from uuid import uuid4
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from .automation import Locator, RecordedStep, SessionConfig, RuleConfig, check_session, now
 
 ROLES={"input","send","response","stop","new_chat","completion","private_chat","private_indicator","reasoning"}
@@ -51,7 +51,16 @@ class Studio:
             if self.bridge.registry.items.get(client_id) is connection:
                 await connection.socket.send_json({"type":"studio_result","id":rid,"result":result})
         except Exception as e:
-            try:await connection.socket.send_json({"type":"studio_result","id":rid,"error":str(e.detail) if isinstance(e,HTTPException) else str(e)[:350]})
+            if isinstance(e,ValidationError):
+                errors=e.errors(include_input=False,include_url=False,include_context=False)
+                first=errors[0] if errors else {}
+                field=".".join(str(x) for x in first.get("loc",()))
+                if "selectors" in first.get("loc",()):
+                    message="Element selector is invalid or too long. Capture a more specific element or its stable parent."
+                else:
+                    message="Invalid Studio configuration: "+field+" ("+first.get("msg","Invalid value")+")"
+            else:message=str(e.detail) if isinstance(e,HTTPException) else str(e)[:350]
+            try:await connection.socket.send_json({"type":"studio_result","id":rid,"error":message})
             except Exception:pass
 
     async def dispatch(self,client_id,connection,op,data):
@@ -110,7 +119,9 @@ class Studio:
                 variants=m.setdefault("variants",{})
                 if op=="variant_save":
                     if len(variants)>=100 and variant_id not in variants:raise HTTPException(422,"Too many website models")
-                    variants[variant_id]={"steps":activation_steps(data.get("steps")),"status":"draft"}
+                    default=data.get("activation_mode")=="default"
+                    if default and data.get("steps"):raise HTTPException(422,"Default model must not have activation steps")
+                    variants[variant_id]={"steps":[] if default else activation_steps(data.get("steps")),"activation_mode":"default" if default else "workflow","status":"draft"}
                 elif op=="variant_delete":
                     variants.pop(variant_id,None)
                     from sqlalchemy import text
@@ -126,7 +137,7 @@ class Studio:
                     variant=variant_for(m,variant_id,ready=False)
                     variant["status"]="draft";await b.save(m)
                     try:
-                        await b.rpc(m,"workflow",{"steps":variant["steps"],"value":"","action":"activate_model","reasoning_preset":True,"allow_recovery":False},timeout=120)
+                        if variant["steps"]:await b.rpc(m,"workflow",{"steps":variant["steps"],"value":"","action":"activate_model","reasoning_preset":True,"allow_recovery":False},timeout=120)
                         count=0
                         async def observe(s):
                             nonlocal count

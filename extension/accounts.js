@@ -55,9 +55,10 @@ async function accountAction(tabId,origin,data){
  const key=accountKey(origin),op=data.action||"list";
  if(op==="list")return accountMetadata(await accountVault(origin));
  if(!["save","new","switch","delete","default","rename"].includes(op))throw Error("Unsupported account action");
- if(accountLocks.has(origin)||[...jobs.values()].some(j=>j.origin===origin))throw Error("Website is busy");
+ if(accountLocks.has(origin)||openingOrigins.has(origin)||[...jobs.values()].some(j=>j.origin===origin))throw Error("Website is busy");
  accountLocks.add(origin);
  try{
+   if(["save","new","switch"].includes(op))await invalidateIdle(origin);
    const tab=await chrome.tabs.get(tabId),u=new URL(tab.url);
    if(u.origin!==origin||tab.incognito)throw Error("Account switching requires an approved normal browser tab");
    const vault=await accountVault(origin),active=vault.accounts.find(a=>a.id===vault.active),target=vault.accounts.find(a=>a.id===data.id);
@@ -97,5 +98,5 @@ async function accountAction(tabId,origin,data){
      }
    }
    await storage.set({[key]:vault});return accountMetadata(vault);
- }finally{accountLocks.delete(origin)}
+ }finally{accountLocks.delete(origin);scheduleIdle(250)}
 }

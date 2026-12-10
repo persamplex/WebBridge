@@ -27,8 +27,6 @@ def visible_models(profile,scope):
 def activation_steps(raw):
     from .automation import RecordedStep
     if not isinstance(raw,list) or not 1<=len(raw)<=50:
-        raise HTTPException(422,"Record model activation and verification")
+        raise HTTPException(422,"Record at least one model activation action")
     steps=[RecordedStep.model_validate(s).clean() for s in raw]
-    if steps[-1]["operation"]!="verify":
-        raise HTTPException(422,"Finish with a verified selected model indicator")
     return steps

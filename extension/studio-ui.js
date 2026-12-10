@@ -233,14 +233,22 @@
   }
   view.append(menu);
   if(activeMenu==="models"){
-    view.append(heading(t("Website models"),t("Record how to select a model, ending with verification of the active model.")));
+    view.append(heading(t("Website models"),t("Record the clicks needed to select a model, then test the recording.")));
     const input=el("input");input.placeholder="gpt-6";input.setAttribute("aria-label",t("Website model ID"));
     view.append(input,btn(t("Record model activation"),()=>run(t("Recording action…"),async()=>{
       const id=input.value.trim();if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(id))throw Error(t("Invalid website model ID"));
+      if(model.variants?.[id]&&!confirm(t("Replace existing model activation?")))return;
       const steps=await tools.record(true);model=await send("variant_save",{name:model.name,version:model.version,variant:id,steps});
     }),"btn primary wide"));
+    view.append(btn(t("Use website default model"),()=>run(t("Saving settings…"),async()=>{
+      const id=input.value.trim();if(!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(id))throw Error(t("Invalid website model ID"));
+      if(model.variants?.[id]&&!confirm(t("Replace existing model activation?")))return;
+      model=await send("variant_save",{name:model.name,version:model.version,variant:id,activation_mode:"default",steps:[]});
+      note(t("Default model saved. Validate before API use."));
+    }),"btn wide"),el("p","sub",t("Use only if the website has a fixed or default model. No model selection is performed.")));
     for(const [id,v] of Object.entries(model.variants||{})){
-      const card=el("div","element");card.append(el("strong","",model.name+"/"+id),el("p","sub",t(v.status==="ready"&&v.validated_version===model.version?"ready":"draft")));
+      const card=el("div","element");card.append(el("strong","",model.name+"/"+id),el("p","sub",t(v.status==="ready"&&v.validated_version===model.version?"ready":v.status==="error"?"error":"draft")+(v.activation_mode==="default"?" · "+t("Website default"):"")));
+      if(v.steps?.length)card.append(btn(t("Test recording"),()=>run(t("Replaying action…"),async()=>{await tools.workflow({steps:v.steps,value:"",reasoning_preset:true});note(t("Recording replay completed. Check the selected model on the website."))})));
       card.append(btn(t("Validate model"),()=>{if(confirm(t("Send a validation message to this website?")))void run(t("Validating…"),async()=>{model=await send("variant_validate",{name:model.name,version:model.version,variant:id})})}),btn(t("Remove"),()=>{if(confirm(t("Remove")+" "+id+"?"))void run(t("Saving settings…"),async()=>{model=await send("variant_delete",{name:model.name,version:model.version,variant:id})})}));
       view.append(card)
     }return
@@ -305,11 +313,11 @@
     (required?view:optional).append(card)
   }
   const workflow=el("div","section");
-  workflow.append(el("h3","",t("Reasoning presets")),el("p","",t("Start with the website menu closed. Record opening it, choosing a level, then verifying the selected indicator. Sliders and native select controls verify their recorded value automatically.")));
+  workflow.append(el("h3","",t("Reasoning presets")),el("p","",t("Start with the menu closed. Record your clicks, press Finish, then use Test preset to replay them.")));
   const presets=el("div","preset-grid");
   for(const level of ["low","medium","high","xhigh"]){
-    const name="reasoning_"+level,steps=model.workflows?.[name],verified=steps?.length&&["range","choose","verify"].includes(steps.at(-1).operation);
-    const box=el("div","preset-card");box.append(el("strong","",t("Effort "+level)),el("span","sub",verified?t("Verification configured"):t("Not configured")));
+    const name="reasoning_"+level,steps=model.workflows?.[name],verified=!!steps?.length;
+    const box=el("div","preset-card");box.append(el("strong","",t("Effort "+level)),el("span","sub",verified?t("Recorded"):t("Not configured")));
     box.append(btn(steps?t("Record again"):t("Record preset"),()=>run(t("Recording action…"),async()=>{
       const recorded=await tools.record(true);
       model=await send("workflow",{name:model.name,version:model.version,action:name,steps:recorded});note(t("Preset saved. Test it before validation."));
@@ -319,7 +327,7 @@
       model=await send("workflow",{name:model.name,version:model.version,action:name,steps:recorded});note(t("Preset saved. Test it before validation."));
     })));
     if(steps)box.append(btn(t("Test preset"),()=>run(t("Replaying action…"),async()=>{
-      await tools.workflow({steps,value:"",reasoning_preset:true});note(t("Preset replay and verification succeeded"));
+      await tools.workflow({steps,value:"",reasoning_preset:true});note(t("Preset replay completed. Check the selected mode on the website."));
     })));
     presets.append(box);
   }
