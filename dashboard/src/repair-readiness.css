@@ -1,0 +1,41 @@
+/* Readiness status is inline, not the dashboard-wide .error alert. */
+.wb-autorepair .wb-readiness-table .wb-readiness-status {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 5px;
+}
+.wb-autorepair .wb-readiness-table .wb-readiness-failure {
+  color: #ff9a9f;
+  font-size: .88rem;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.wb-autorepair .wb-readiness-table .wb-readiness-status > .wb-run-sub {
+  margin: 0;
+  max-inline-size: 58ch;
+}
+.wb-autorepair .wb-readiness-table .wb-agent-stages {
+  margin: 2px 0 0;
+  width: min(100%, 28rem);
+}
+.wb-autorepair .wb-readiness-table .wb-agent-stages summary {
+  width: fit-content;
+  max-inline-size: 100%;
+  border-radius: 4px;
+  padding: 2px;
+  color: var(--text, #e1e9fa);
+}
+.wb-autorepair .wb-readiness-table .wb-agent-stages summary:focus-visible {
+  outline: 2px solid #80d7fb;
+  outline-offset: 3px;
+}
+.wb-autorepair .wb-readiness-table .wb-agent-stages > div {
+  padding: 3px 0;
+  align-items: baseline;
+}
+.wb-autorepair .wb-readiness-table .wb-readiness-step[data-status="failed"] {color: #ff9a9f;}
+.wb-autorepair .wb-readiness-table .wb-readiness-step[data-status="passed"] {color: #82dbb6;}
+.wb-autorepair .wb-readiness-table .wb-readiness-step[data-status="testing"] {color: #80d7fb;}

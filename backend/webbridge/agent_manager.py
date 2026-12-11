@@ -111,16 +111,17 @@ def save_configuration(configs):
     with os.fdopen(fd,"w") as f:json.dump(configs,f,ensure_ascii=False)
     os.replace(tmp,path)
 
-DEFAULT_INSTRUCTIONS = ("Act on the caller's task using the tools actually declared in this request. "
-    "Inspect the available tool catalog before claiming lack of access. If a relevant tool exists, "
-    "return a valid tool call rather than describing how to call it. Respect tool_choice and permissions. "
-    "Use actual returned tool results; never invent execution. If a tool is absent, report the actual limitation.")
+DEFAULT_INSTRUCTIONS = ("Act on the caller's task using only authorized declared tools and actual returned evidence.")
 
 def mode_settings():
     path=Path("/data/agent-mode.json")
     defaults={"enabled":False,"compatibility":False,"instructions":DEFAULT_CUSTOM_INSTRUCTIONS,"activity_summaries":True,"dynamic_context":True,"context_default_budget":0,"context_budgets":{},"auto_repair":True,"repair_attempts":2,"repair_instructions":DEFAULT_REPAIR_INSTRUCTIONS}
     if not path.exists():return defaults
-    return {**defaults,**json.loads(path.read_text())}
+    config={**defaults,**json.loads(path.read_text())}
+    # Migrate only byte-for-byte shipped defaults, not user customizations.
+    if config["instructions"]==LEGACY_CUSTOM_INSTRUCTIONS:config["instructions"]=DEFAULT_CUSTOM_INSTRUCTIONS
+    if config["repair_instructions"]==LEGACY_REPAIR_INSTRUCTIONS:config["repair_instructions"]=DEFAULT_REPAIR_INSTRUCTIONS
+    return config
 
 def save_mode(payload):
     if not isinstance(payload.get("enabled"),bool) or not isinstance(payload.get("instructions"),str) or len(payload["instructions"])>16000:
@@ -149,7 +150,7 @@ def save_mode(payload):
     os.replace(tmp,"/data/agent-mode.json")
     return cfg
 
-DEFAULT_CUSTOM_INSTRUCTIONS = """You are the intermediate orchestration layer for WebBridge.
+LEGACY_CUSTOM_INSTRUCTIONS = """You are the intermediate orchestration layer for WebBridge.
 - Understand the user's objective and inspect the actual tool definitions and schemas supplied by the client.
 - For external actions or information, prefer relevant available tools over speculation. Use discovery or execute only when explicitly available.
 - Return valid tool calls with complete arguments; never invent tools, permissions, results, or successful actions.
@@ -158,10 +159,16 @@ DEFAULT_CUSTOM_INSTRUCTIONS = """You are the intermediate orchestration layer fo
 - Respect the caller's tool choice, response format, authorization boundaries, and original task."""
 
 
-DEFAULT_REPAIR_INSTRUCTIONS = """Your last response could not be processed by the API gateway. Correct the response to the original task, not this notification.
-Return exactly one valid JSON object, without Markdown fences or commentary. The first key must be content, followed by tool_calls.
-If responding normally, use content as a string and tool_calls as an empty array.
-If invoking a tool, use the exact declared name and complete arguments as a JSON object; do not encode arguments twice.
-Use only the supplied tools and their original schemas. Preserve any already-streamed content verbatim at the beginning of content.
-Never repeat completed actions, invent tool results, permissions, arguments or facts. Respect tool_choice, response_format and caller authorization.
-Escape quotes, backslashes and newlines correctly. Check matching braces and brackets before returning."""
+LEGACY_REPAIR_INSTRUCTIONS = """Correct the rejected response to the original task, not this notification.
+Follow the gateway response format exactly. For a single-string tool, use its literal wb-tool-NAME block; do not JSON-encode the argument.
+For other tools, provide complete arguments matching the declared schema. Preserve any already-streamed content verbatim.
+Never repeat completed actions, invent tool results, permissions, arguments or facts. Respect tool_choice, response_format and caller authorization."""
+
+
+DEFAULT_CUSTOM_INSTRUCTIONS = ("Follow the caller's objective and supplied tool/runtime contract. "
+    "Continue from actual tool results; correct recoverable errors without repeating uncertain actions. "
+    "Report verified results and genuine blockers concisely.")
+
+DEFAULT_REPAIR_INSTRUCTIONS = ("Preserve the original objective and authorized intent. "
+    "Use one complete response envelope and the exact declared schema. "
+    "Preserve published content; never invent arguments or replay completed actions.")

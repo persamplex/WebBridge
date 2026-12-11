@@ -92,6 +92,10 @@ def classify_stream(snapshot):
     """Classify a snapshot without exposing a JSON envelope or tool arguments."""
     value=snapshot.lstrip("\ufeff \t\r\n")
     if not value:return "empty",""
+    # A renderer may expose a literal tool language label as plain text.
+    # Do not publish it (including an incomplete label) as user content.
+    from .json_bridge import literal_intent
+    if literal_intent(value) or "wb-tool".startswith(value) or value.startswith("wb-tool-"):return "structured_pending",""
     prefix=structured_text_prefix(value)
     if prefix:return "json_content",prefix
     if value.startswith(("{","[","`","~~~")):return "structured_pending",""

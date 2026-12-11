@@ -6,11 +6,16 @@ from .json_bridge import dumps
 def compact_text(text):
     # Only remove consecutive identical prose lines and excess blank lines outside fenced code.
     lines=text.splitlines(keepends=True)
-    out=[]; fence=False; previous=None; blank=0
+    out=[]; fence=None; previous=None; blank=0
     for line in lines:
-        if line.lstrip().startswith(("\x60\x60\x60","~~~")):
-            fence=not fence;out.append(line);previous=None;blank=0;continue
-        if fence:out.append(line);continue
+        marker=re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$",line.rstrip("\r\n"))
+        if fence is not None:
+            out.append(line)
+            if marker and marker[1][0]==fence[0] and len(marker[1])>=len(fence) and not marker[2].strip():
+                fence=None;previous=None;blank=0
+            continue
+        if marker:
+            fence=marker[1];out.append(line);previous=None;blank=0;continue
         if not line.strip():
             blank+=1
             if blank<=1:out.append(line)

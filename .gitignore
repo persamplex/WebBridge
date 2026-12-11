@@ -8,13 +8,3 @@ dist/
 
 server.env
 runtime-data/
-
-.env.*
-!.env.example
-*.db-*
-*.sqlite*
-*.pem
-*.key
-*.log
-*.crx
-*.zip

@@ -19,3 +19,93 @@ header{gap:8px}.brand img{width:36px;height:36px}.brand h1{font-size:17px}.brand
 .wave.live i,.badge.connected i{animation:none}.icon:hover{transform:none}
 button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid #65e4c6;outline-offset:3px}
 footer{font-size:11px;gap:8px;flex-wrap:wrap}
+
+/* Keep own-tab controls separate from connection telemetry. */
+.managed-tabs{margin-top:12px;padding:12px 13px;border:1px solid #2b3e53;border-radius:12px;background:#132235}
+.managed-head,.managed-tab-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.managed-head h2{margin:0;font-size:13px;font-weight:700}
+.managed-head button{min-height:30px;font-size:11px}
+.managed-note{color:#b8cbdc;margin:7px 0;line-height:1.55}
+.managed-note:empty{display:none}
+.managed-tabs summary{cursor:pointer;padding:5px 0;color:#d0dfec;line-height:1.45}
+.managed-list{list-style:none;padding:0;margin:3px 0 7px;max-height:190px;overflow:auto}
+.managed-list li{margin:0 0 4px;line-height:1.5}
+.managed-site{margin:8px 0 0;font-size:12px;font-weight:650;overflow-wrap:anywhere;unicode-bidi:isolate}
+.managed-site-tabs{margin:4px 0 0;padding-inline-start:13px;list-style:disc}
+.managed-tab-row{color:#a6b8ca;font-size:11px}
+.managed-tab-row b{color:#c9d8e6;font-weight:600}
+
+/* Keep the browser popup usable when the available width is constrained. */
+body{width:min(360px,100vw)}
+@media (prefers-reduced-motion:no-preference){
+ .managed-tabs details[open]>.managed-list,.maintenance[open]>:not(summary){animation:wb-popup-disclose 130ms ease-out both}
+ @keyframes wb-popup-disclose{from{opacity:.55;transform:translateY(-2px)}to{opacity:1;transform:translateY(0)}}
+}
+
+/* Keep the connection badge from competing with the brand for header width. */
+header{display:grid;grid-template-columns:minmax(0,1fr) max-content;gap:8px;align-items:center}
+.brand{grid-column:1;grid-row:1}
+.brand img{flex:none}
+.brand>div{min-width:0}
+.brand h1{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.headright{grid-column:2;grid-row:1}
+.headright .icon{flex:none}
+header #status{grid-column:1/-1;grid-row:2;justify-self:start;max-inline-size:100%;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
+header #status i{flex:none}
+.managed-head h2{overflow-wrap:anywhere}
+@media (max-width:250px){
+ body{padding:12px}
+ .brand{grid-column:1/-1}
+ .headright{grid-row:2}
+ header #status{grid-column:1}
+ .managed-head{display:grid;justify-items:start;gap:6px}
+}
+
+/* Compact idle view: one action, then two disclosures. No scrollbar hiding. */
+body{width:min(320px,100%);padding:11px}
+header{margin-bottom:10px;gap:6px}
+.brand img{width:26px;height:26px}
+.brand h1{font-size:14px}
+.brand small{margin-top:1px;font-size:10px;line-height:1.3}
+.headright .icon{width:25px;height:25px}
+header #status{font-size:10px;padding:3px 6px;white-space:nowrap;line-height:1.2}
+.is-connected #nextStep{display:none}
+.next-step{font-size:11px;margin:6px 0 8px;line-height:1.45}
+.site,.connection{padding:8px;border-radius:9px}
+.sitehead{gap:4px;align-items:baseline}
+.site .overline,.site .access{font-size:9px;line-height:1.2}
+.site strong{font-size:13px;margin:4px 0 7px}
+.site .primary,.site .secondary{min-height:29px;font-size:11px;padding:4px 6px;line-height:1.3}
+#choose{font-size:10px;padding:5px 0 0}
+#choosebox .row{flex-wrap:wrap}
+#choosebox input{min-width:72px}
+.managed-tabs{margin-top:7px;padding:0 8px 0;border-radius:8px}
+.managed-tabs summary{padding:7px 0;font-size:11px;font-weight:650;line-height:1.25}
+.managed-tabs summary small{display:block;color:#9eb0c4;margin-top:3px;font-size:10px;font-weight:400}
+.managed-tabs .secondary{font-size:10px;min-height:25px;margin-bottom:6px;padding:3px 7px}
+.managed-note{font-size:10px;margin:0 0 4px}
+.maintenance{margin-top:7px;padding-top:3px}
+.maintenance summary{font-size:11px;line-height:1.25}
+.release-meta{font-size:10px;color:#8da2b8;margin:5px 0 0}
+footer{margin-top:4px}
+/* Intrinsic width removes the percentage/viewport sizing loop in Chrome action popups. */
+:root{inline-size:344px;min-inline-size:344px}
+body{inline-size:344px;min-inline-size:344px;padding:14px}
+header{margin-bottom:13px;gap:8px;grid-template-columns:minmax(0,1fr) max-content max-content}
+.brand{grid-column:1;grid-row:1;gap:8px}
+.brand img{width:30px;height:30px}
+.brand h1{font-size:16px}
+.headright{grid-column:3;grid-row:1;gap:5px}
+.headright .icon{width:29px;height:29px}
+header #status{grid-column:2;grid-row:1;font-size:10px;padding:4px 7px}
+.site,.connection{padding:11px;border-radius:10px}
+.sitehead{gap:7px}
+.site .overline,.site .access{font-size:10px}
+.site strong{font-size:14px;margin:5px 0 8px}
+.site .primary,.site .secondary{min-height:34px;font-size:12px;padding:5px 8px}
+#choose{font-size:11px;padding:6px 0 0}
+.managed-tabs{margin-top:9px;padding-inline:10px;border-radius:9px}
+.managed-tabs summary{padding:9px 0}
+.managed-tabs summary small{float:inline-end;margin:0;margin-inline-start:6px}
+.maintenance{margin-top:8px;padding-top:4px}
+footer{margin-top:6px}

@@ -55,7 +55,7 @@ const dictionary:Record<string,string>={
   "Open model management": "مدیریت مدل‌ها",
   "Connected agents": "مرورگرهای متصل",
   "Ready models": "مدل‌های آماده",
-  "Open browser tabs": "تب‌های باز مرورگر",
+  "Open browser tabs": "تب‌های مدیریت‌شده WebBridge",
   "Across connected agents": "در مرورگرهای متصل",
   "Recent operations": "عملیات اخیر",
   "Latest recorded events": "آخرین رویدادهای ثبت‌شده",

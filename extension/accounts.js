@@ -55,6 +55,7 @@ async function accountAction(tabId,origin,data){
  const key=accountKey(origin),op=data.action||"list";
  if(op==="list")return accountMetadata(await accountVault(origin));
  if(!["save","new","switch","delete","default","rename"].includes(op))throw Error("Unsupported account action");
+ const health=siteHealthJobs.get(origin);if(health){health.cancelled=true;for(let i=0;i<20&&siteHealthJobs.has(origin);i++)await pause(100)}
  if(accountLocks.has(origin)||openingOrigins.has(origin)||[...jobs.values()].some(j=>j.origin===origin))throw Error("Website is busy");
  accountLocks.add(origin);
  try{

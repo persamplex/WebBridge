@@ -38,6 +38,30 @@ class ExecutionEvent(Base):
     id: Mapped[str]=mapped_column(String(36),primary_key=True)
     timestamp: Mapped[str]=mapped_column(String(40),nullable=False,index=True)
     stage: Mapped[str]=mapped_column(String(80),nullable=False)
-    model: Mapped[str|None]=mapped_column(String(80))
-    request_id: Mapped[str|None]=mapped_column(String(36))
+    model: Mapped[str|None]=mapped_column(String(161))
+    request_id: Mapped[str|None]=mapped_column(String(80))
     detail: Mapped[str|None]=mapped_column(Text)
+    trace_id: Mapped[str|None]=mapped_column(String(80),index=True)
+    device_id: Mapped[str|None]=mapped_column(String(80))
+    website_id: Mapped[str|None]=mapped_column(String(80))
+    profile_id: Mapped[str|None]=mapped_column(String(80))
+    model_id: Mapped[str|None]=mapped_column(String(80))
+
+class SmartEngineConfig(Base):
+    __tablename__="smart_engine_config"
+    id: Mapped[int]=mapped_column(Integer,primary_key=True)
+    config: Mapped[str]=mapped_column(Text,nullable=False)
+
+class SmartEngineAffinity(Base):
+    __tablename__="smart_engine_affinity"
+    id: Mapped[str]=mapped_column(String(64),primary_key=True)
+    destination: Mapped[str]=mapped_column(String(161),nullable=False)
+    identity: Mapped[str]=mapped_column(String(64),nullable=False)
+
+class PolicySettings(Base):
+    __tablename__="policy_settings"
+    id: Mapped[int]=mapped_column(Integer,primary_key=True)
+    revision: Mapped[int]=mapped_column(Integer,nullable=False)
+    config: Mapped[str]=mapped_column(Text,nullable=False)
+
+# Trace metadata is additive; legacy request_id remains the cancellable RPC ID.

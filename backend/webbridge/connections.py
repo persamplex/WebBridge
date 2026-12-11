@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from fastapi import WebSocket
 from datetime import datetime
+from uuid import uuid4
 from .db import utcnow
 
 @dataclass
@@ -10,6 +11,7 @@ class Connection:
     extension_version: str
     last_heartbeat: datetime = field(default_factory=utcnow)
     tab_count: int = 0
+    repair_session_id: str = field(default_factory=lambda: uuid4().hex)
 
 class ConnectionRegistry:
     def __init__(self):
